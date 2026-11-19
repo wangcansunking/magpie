@@ -34,6 +34,7 @@ import (
 	"github.com/yetone/magpie/internal/shortcut"
 	"github.com/yetone/magpie/internal/stats"
 	"github.com/yetone/magpie/internal/update"
+	"github.com/yetone/magpie/internal/wan"
 	"github.com/yetone/magpie/internal/webview2env"
 )
 
@@ -486,6 +487,7 @@ func Run(version string, showMain bool, link string) error {
 			defer applog.Ended("quit")
 			unhookNoActivate()
 			stopEfficiencyMode()
+			wan.Shutdown()
 			stopServing()
 			proc.EndProbes()
 			if handedOver.Load() {
