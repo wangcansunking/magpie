@@ -11,7 +11,10 @@ const (
 	esContinuous      = 0x80000000
 )
 
-var setThreadExecutionState = syscall.NewLazyDLL("kernel32.dll").NewProc("SetThreadExecutionState")
+var setThreadExecutionState interface {
+	Find() error
+	Call(...uintptr) (uintptr, uintptr, error)
+} = syscall.NewLazyDLL("kernel32.dll").NewProc("SetThreadExecutionState")
 
 // takeHold asks Windows to keep the system awake, with display its display
 // on too, from a thread of its own, whose state it is, and clears it on that
@@ -20,8 +23,9 @@ func takeHold(display bool) (func(), error) {
 	if err := setThreadExecutionState.Find(); err != nil {
 		return nil, err
 	}
-	done, set := make(chan struct{}), make(chan error, 1)
+	done, exited, set := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
+		defer close(exited)
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		if r, _, err := setThreadExecutionState.Call(executionState(display)); r == 0 {
@@ -33,9 +37,10 @@ func takeHold(display bool) (func(), error) {
 		setThreadExecutionState.Call(esContinuous)
 	}()
 	if err := <-set; err != nil {
+		<-exited
 		return nil, err
 	}
-	return func() { close(done) }, nil
+	return func() { close(done); <-exited }, nil
 }
 
 // executionState is what takeHold sets.

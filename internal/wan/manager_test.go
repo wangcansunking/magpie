@@ -129,6 +129,9 @@ func TestFakeSDK(t *testing.T) {
 	if mode == "exit" {
 		os.Exit(29)
 	}
+	if mode == "reconnecting" {
+		fmt.Printf("{\"version\":1,\"generation\":%q,\"event\":\"recovery\",\"attempts\":0,\"retryInMs\":0,\"retrying\":false}\n", prepare.Generation)
+	}
 	if strings.HasPrefix(mode, "credentials") {
 		var revision uint64
 		for {
@@ -202,6 +205,8 @@ func fakeManager(t *testing.T, mode string, handler http.Handler) (*Manager, str
 	}
 	m := New(handler)
 	m.runtime = &tunnelRuntime{}
+	// Never change the test machine's idle-sleep state.
+	m.holdAwake = func() (func(), error) { return func() {}, nil }
 	m.account = func(context.Context, string) (Account, error) {
 		return Account{ID: "github:1", Name: "fixture", Provider: "github"}, nil
 	}

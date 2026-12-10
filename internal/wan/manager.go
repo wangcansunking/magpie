@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/awake"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/plugin"
@@ -69,6 +70,7 @@ type Manager struct {
 	proxy           func(context.Context, func()) (*wanProxy, error)
 	command         func(string, ...string) *exec.Cmd
 	startTree       func(*exec.Cmd) (sdkTree, error)
+	holdAwake       func() (func(), error)
 	wait            time.Duration
 	runtime         *tunnelRuntime
 	owner           context.Context
@@ -111,7 +113,8 @@ func New(handler http.Handler) *Manager {
 	m := &Manager{usage: &usageMonitor{request: make(chan struct{}, 1)},
 		handler: handler, path: filepath.Join(settings.Dir(), "wan.json"),
 		find: availableRuntime, hasRuntime: cachedRuntimeAvailable, install: plugin.Bun, proxy: startWANProxy, command: proc.Command, startTree: startSDKTree,
-		wait: 90 * time.Second, runtime: &processTunnels, clientID: DefaultGitHubClientID,
+		holdAwake: awake.HoldSystem,
+		wait:      90 * time.Second, runtime: &processTunnels, clientID: DefaultGitHubClientID,
 		status: Status{State: "stopped", Auth: AuthStatus{State: "signed_out", Storage: "memory"}},
 	}
 	m.account = func(ctx context.Context, token string) (Account, error) {
@@ -445,6 +448,7 @@ func (m *Manager) run(r *hosting) {
 	var proxy *wanProxy
 	var cancelProxy context.CancelFunc
 	var unlock func()
+	var releaseAwake func()
 	ready := false
 	defer func() {
 		if r.ctx.Err() != nil {
@@ -481,6 +485,9 @@ func (m *Manager) run(r *hosting) {
 		}
 		if unlock != nil {
 			unlock()
+		}
+		if releaseAwake != nil {
+			releaseAwake()
 		}
 		record := diagnosticRecord{Event: "stopped"}
 		if failure != nil {
@@ -563,6 +570,13 @@ func (m *Manager) run(r *hosting) {
 	if !held {
 		failure = errors.New("Another backend owns WAN gateway, or its runtime lock is unavailable")
 		return
+	}
+	// Explicit WAN hosting needs availability even with no client requests.
+	// Own the temporary system-only hold with this generation, not a page or
+	// the agent-task KeepAwake preference. An OS refusal must not prevent WAN.
+	releaseAwake, err = m.holdAwake()
+	if err != nil {
+		log.Print("wan: could not prevent idle sleep; hosting continues: ", err)
 	}
 	account, err := m.account(startup, snapshotToken)
 	if err != nil {

@@ -228,6 +228,36 @@ setting of that particular app or a successful sign-in from magpie. A
 to edit an app the user does not own. No real GitHub grant or public tunnel
 has been verified as part of the offline checks.
 
+## Keeping the hosting computer awake
+
+After explicit Start validates credentials/runtime and acquires the hosting
+lock, the generation takes a system-only idle-sleep inhibitor through
+[`awake.HoldSystem`](../../internal/awake/service.go). It holds this while
+starting, serving without client requests, reconnecting and cleaning up. Stop,
+startup failure, terminal failure, logout and gateway shutdown release it before
+the generation reports completion. Construction, owner attachment, sign-in and
+status/page reads never take a hold. Concurrent Starts share one generation and
+one hold; a later explicit Start acquires a fresh one.
+
+This service hold is separate from General's agent-task `KeepAwake` preference;
+it never enables or rewrites that preference or `KeepAwakeDisplay`. WAN never
+requests the display, simulates user input, invokes `powercfg`, requires
+elevation or changes permanent power settings. An independently enabled display
+hold can still keep the display on. An acquisition/startup error reported by the
+OS adapter is logged once for that Start and does not prevent WAN hosting; a
+new explicit Start tries again. The existing macOS/Linux adapters report helper
+startup, not an acknowledged OS assertion: a later helper refusal or exit is
+not detected or retried. Only the Windows native API has been smoke-tested for
+this service hold; native macOS/Linux behavior remains unverified.
+
+Windows uses `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`
+on a dedicated OS thread, clearing it on that same thread when released. macOS
+uses `caffeinate -i`; Linux uses the existing `systemd-inhibit` adapter, whose
+idle inhibitor a desktop may also apply to the display. This is a request to
+prevent automatic idle sleep, not a guarantee against explicit sleep or
+hibernation, lid actions, administrator policy, or host/cloud VM suspension.
+It does not add automatic recovery after a terminal WAN failure.
+
 ## Hosting lifecycle
 
 1. The user signs in explicitly and creates independent named WAN keys.
