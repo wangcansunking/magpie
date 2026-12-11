@@ -64,15 +64,24 @@ var readOnlyRoutes = map[string]bool{
 // ReadOnlyCode is the error code a read-only key is refused a route with.
 const ReadOnlyCode = provider.KeyReadOnlyCode
 
-// routeMux is a ServeMux that keeps the patterns it was given.
+// routeMux keeps the registered patterns. A restricted listener can
+// select registrations when the mux is built, not on each request.
 type routeMux struct {
 	*http.ServeMux
 	patterns []string
+	include  func(string) bool
 }
 
 func (m *routeMux) HandleFunc(pattern string, h func(http.ResponseWriter, *http.Request)) {
+	m.Handle(pattern, http.HandlerFunc(h))
+}
+
+func (m *routeMux) Handle(pattern string, h http.Handler) {
+	if m.include != nil && !m.include(pattern) {
+		return
+	}
+	m.ServeMux.Handle(pattern, h)
 	m.patterns = append(m.patterns, pattern)
-	m.ServeMux.HandleFunc(pattern, h)
 }
 
 // BrowserKeyCode is the error code the Magpie Browser extension's key

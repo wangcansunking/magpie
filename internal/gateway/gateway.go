@@ -1174,7 +1174,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	defer releaseServing()
 	// and keeps macOS from App Napping the process the agents wait on (#6261)
 	defer awake.NoNap()()
-	// and, when settings say to, keeps the computer awake while agents work
+	// and, when settings say to, keeps the computer awake for agents and WAN
 	bg.Go("awake.Keep", func() {
 		awake.Keep(ctx, func() awake.Level {
 			switch set := settings.Shared(); {
@@ -1184,7 +1184,11 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 				return awake.Display
 			}
 			return awake.System
-		}, s.awakeState)
+		}, func() awake.State {
+			st := s.awakeState() // retain upstream's tool-turn and network-sharing holds
+			st.Busy = st.Busy || awakeState(Busy{}, s.WANStatus().State).Busy
+			return st
+		})
 	})
 	// and, on Windows, serves WSL distros under NAT at Windows' address on
 	// their network (wsl.go)
@@ -1286,16 +1290,36 @@ func (s *Server) Handler() http.Handler {
 	return localKeysOnly(socketEntry(s.dumpFirst(s.apiHandler(mux))))
 }
 
+// apiHandler shares all request policy with WAN without exposing local-only
+// routes or socket upgrades. Ordinary Handler adds its local diagnostics and
+// per-turn WebSocket entry outside these wrappers.
+func (s *Server) apiHandler(mux *routeMux) http.Handler {
+	// the agent's Retry-After is bounded on the way out (retryCapped); a
+	// caller the gateway is shared with isn't told how it was routed
+	// (routingUntold)
+	return retryCapped(s.counted(headerLogged(holdCatalog(corsGuard(callerGuard(routingUntold(readOnlyGuard(mux, keySurfaceGuard(mux, withCaller(keptBodyRequests(keyLimited(remoteHeld(agentHeld(s.keySessions(mux, s.keySlots(mux, mux))))))))))))))))
+}
+
 // routes are the client APIs, each by its pattern: readOnlyGuard reads
 // which one a request is for, and TestReadOnlyKeyEveryRoute that each is
 // judged for a read-only key.
 func (s *Server) routes() *routeMux {
-	mux := &routeMux{ServeMux: http.NewServeMux()}
+	return s.clientRoutes(nil)
+}
+
+// clientRoutes assembles the same registrations for either listener. A
+// restricted listener supplies its own exact pattern policy.
+func (s *Server) clientRoutes(include func(string) bool) *routeMux {
+	mux := &routeMux{ServeMux: http.NewServeMux(), include: include}
 	mux.HandleFunc("GET /{$}", s.info)
 	// an OpenAI-compatible base URL answers too: Empryo lists a provider with
 	// no key of its own only when its baseURL does
 	mux.HandleFunc("GET /v1", s.info)
 	mux.HandleFunc("GET /v1/{$}", s.info)
+	mux.HandleFunc("GET /v1/models", s.models)
+	mux.HandleFunc("GET /models", s.models)
+	mux.HandleFunc("GET /v1/models/{id...}", s.model)
+	mux.HandleFunc("GET /muse-code/models", s.museModels)
 	// Claude Desktop's third-party gateway looks for one here before it
 	// takes the address
 	mux.HandleFunc("GET /api/hello", func(w http.ResponseWriter, r *http.Request) {
@@ -1389,10 +1413,47 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("POST "+provider.RemoteUpdatePath, s.remoteUpdate)
 	mux.HandleFunc("GET /v1/magpie/omarchy", s.omarchyTheme)
 	mux.HandleFunc("OPTIONS /v1/magpie/omarchy", s.omarchyTheme)
+	mux.HandleFunc("POST /v1/chat/completions", s.handle(provider.Chat))
+	mux.HandleFunc("POST /chat/completions", s.handle(provider.Chat))
+	mux.HandleFunc("POST /v1/responses", s.handle(provider.Responses))
+	mux.HandleFunc("POST /responses", s.handle(provider.Responses))
+	mux.HandleFunc("POST /v1/responses/compact", s.responsesCompact)
+	mux.HandleFunc("POST /responses/compact", s.responsesCompact)
+	mux.HandleFunc("GET /v1/responses", s.responsesOverHTTP)
+	mux.HandleFunc("GET /responses", s.responsesOverHTTP)
+	mux.HandleFunc("POST /v1/messages", keepsSignIn(s.handle(provider.Anthropic)))
+	mux.HandleFunc("POST /messages", keepsSignIn(s.handle(provider.Anthropic)))
 	mux.HandleFunc("POST /v1/systemone", s.serveSystemOne)
 	// Codex's web.run tool (anton on Discord)
 	mux.HandleFunc("POST /v1"+AlphaSearchPath, s.alphaSearch)
 	mux.HandleFunc("POST "+AlphaSearchPath, s.alphaSearch)
+	mux.HandleFunc("POST /v1/messages/count_tokens", keepsSignIn(s.countTokens))
+	mux.HandleFunc("POST /v1/images/generations", s.images(false))
+	mux.HandleFunc("POST /images/generations", s.images(false))
+	mux.HandleFunc("POST /v1/images/edits", s.images(true))
+	mux.HandleFunc("POST /images/edits", s.images(true))
+	mux.HandleFunc("POST /v1/embeddings", s.retrieve("/embeddings", "embeddings"))
+	mux.HandleFunc("POST /embeddings", s.retrieve("/embeddings", "embeddings"))
+	mux.HandleFunc("POST /v1/rerank", s.retrieve("/rerank", "rerank"))
+	mux.HandleFunc("POST /rerank", s.retrieve("/rerank", "rerank"))
+	// OpenAI's Decisions API, typed answers to questions on one input
+	mux.HandleFunc("POST /v1/decisions", s.decide)
+	mux.HandleFunc("POST /decisions", s.decide)
+	// speech to text, for a client's voice input (#2053)
+	mux.HandleFunc("POST /v1/audio/transcriptions", s.transcribe("/audio/transcriptions", "transcriptions"))
+	mux.HandleFunc("POST /audio/transcriptions", s.transcribe("/audio/transcriptions", "transcriptions"))
+	mux.HandleFunc("GET /v1/realtime", s.realtime)
+	mux.HandleFunc("GET /realtime", s.realtime)
+	mux.HandleFunc("POST /v1/audio/translations", s.transcribe("/audio/translations", "translations"))
+	mux.HandleFunc("POST /audio/translations", s.transcribe("/audio/translations", "translations"))
+	mux.HandleFunc("POST /v1/audio/speech", s.speak)
+	mux.HandleFunc("POST /audio/speech", s.speak)
+	mux.HandleFunc("POST /v1/videos", s.videosCreate)
+	mux.HandleFunc("POST /videos", s.videosCreate)
+	mux.HandleFunc("GET /v1/videos/{id}", s.videosGet)
+	mux.HandleFunc("GET /videos/{id}", s.videosGet)
+	mux.HandleFunc("GET /v1/videos/{id}/content", s.videosContent)
+	mux.HandleFunc("GET /videos/{id}/content", s.videosContent)
 	// a provider's own API, as it is, at its host (native.go)
 	for _, m := range nativeMethods {
 		mux.HandleFunc(m+" "+NativePath+"{provider}/{path...}", s.native)
@@ -1435,71 +1496,13 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc(HubMCPAll, s.hubMCP)
 	mux.HandleFunc(CodexPath+"/", s.codexBackend)
 	mux.HandleFunc("GET "+CodexCatalogPath, s.codexCatalog)
-	mux.HandleFunc("GET /v1/realtime", s.realtime)
-	mux.HandleFunc("GET /realtime", s.realtime)
-	mux.HandleFunc("POST /v1/responses/compact", s.responsesCompact)
-	mux.HandleFunc("POST /responses/compact", s.responsesCompact)
+	mux.HandleFunc("GET /v1beta/models", s.geminiModels)
+	mux.HandleFunc("POST /v1beta/models/{call...}", s.gemini)
 	mux.HandleFunc("POST "+interactionsPath, s.interactions)
-	s.inferenceRoutes(mux)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, provider.Chat, http.StatusNotFound, "magpie serves /v1/chat/completions, /v1/responses, /v1/messages, /v1/systemone, /v1/images/generations, /v1/images/edits, /v1/videos, /v1/embeddings, /v1/rerank, /v1/decisions, /v1/audio/transcriptions, /v1/audio/translations, /v1/audio/speech, /v1/realtime (WebSocket), /v1beta/models/* and /v1beta/interactions")
 	})
 	return mux
-}
-
-// inferenceRoutes is shared by the local and strict WAN entry points. Only
-// inference and model discovery belong here: no control APIs, MCP tools,
-// internal callbacks, or arbitrary backend subtrees.
-func (s *Server) inferenceRoutes(mux *routeMux) {
-	mux.HandleFunc("GET /v1/models", s.models)
-	mux.HandleFunc("GET /models", s.models)
-	mux.HandleFunc("GET /v1/models/{id...}", s.model)
-	mux.HandleFunc("GET /muse-code/models", s.museModels)
-	mux.HandleFunc("POST /v1/chat/completions", s.handle(provider.Chat))
-	mux.HandleFunc("POST /chat/completions", s.handle(provider.Chat))
-	mux.HandleFunc("POST /v1/responses", s.handle(provider.Responses))
-	mux.HandleFunc("POST /responses", s.handle(provider.Responses))
-	mux.HandleFunc("GET /v1/responses", s.responsesOverHTTP)
-	mux.HandleFunc("GET /responses", s.responsesOverHTTP)
-	mux.HandleFunc("POST /v1/messages", keepsSignIn(s.handle(provider.Anthropic)))
-	mux.HandleFunc("POST /messages", keepsSignIn(s.handle(provider.Anthropic)))
-	mux.HandleFunc("POST /v1/messages/count_tokens", keepsSignIn(s.countTokens))
-	mux.HandleFunc("POST /v1/images/generations", s.images(false))
-	mux.HandleFunc("POST /images/generations", s.images(false))
-	mux.HandleFunc("POST /v1/images/edits", s.images(true))
-	mux.HandleFunc("POST /images/edits", s.images(true))
-	mux.HandleFunc("POST /v1/embeddings", s.retrieve("/embeddings", "embeddings"))
-	mux.HandleFunc("POST /embeddings", s.retrieve("/embeddings", "embeddings"))
-	mux.HandleFunc("POST /v1/rerank", s.retrieve("/rerank", "rerank"))
-	mux.HandleFunc("POST /rerank", s.retrieve("/rerank", "rerank"))
-	// OpenAI's Decisions API, typed answers to questions on one input
-	mux.HandleFunc("POST /v1/decisions", s.decide)
-	mux.HandleFunc("POST /decisions", s.decide)
-	// speech to text, for a client's voice input (#2053)
-	mux.HandleFunc("POST /v1/audio/transcriptions", s.transcribe("/audio/transcriptions", "transcriptions"))
-	mux.HandleFunc("POST /audio/transcriptions", s.transcribe("/audio/transcriptions", "transcriptions"))
-	mux.HandleFunc("POST /v1/audio/translations", s.transcribe("/audio/translations", "translations"))
-	mux.HandleFunc("POST /audio/translations", s.transcribe("/audio/translations", "translations"))
-	mux.HandleFunc("POST /v1/audio/speech", s.speak)
-	mux.HandleFunc("POST /audio/speech", s.speak)
-	mux.HandleFunc("POST /v1/videos", s.videosCreate)
-	mux.HandleFunc("POST /videos", s.videosCreate)
-	mux.HandleFunc("GET /v1/videos/{id}", s.videosGet)
-	mux.HandleFunc("GET /videos/{id}", s.videosGet)
-	mux.HandleFunc("GET /v1/videos/{id}/content", s.videosContent)
-	mux.HandleFunc("GET /videos/{id}/content", s.videosContent)
-	mux.HandleFunc("GET /v1beta/models", s.geminiModels)
-	mux.HandleFunc("POST /v1beta/models/{call...}", s.gemini)
-}
-
-// apiHandler shares all request policy with WAN without exposing local-only
-// routes or socket upgrades. Ordinary Handler adds its local diagnostics and
-// per-turn WebSocket entry outside these wrappers.
-func (s *Server) apiHandler(mux *routeMux) http.Handler {
-	// the agent's Retry-After is bounded on the way out (retryCapped); a
-	// caller the gateway is shared with isn't told how it was routed
-	// (routingUntold)
-	return retryCapped(s.counted(headerLogged(holdCatalog(corsGuard(callerGuard(routingUntold(readOnlyGuard(mux, keySurfaceGuard(mux, withCaller(keptBodyRequests(keyLimited(remoteHeld(agentHeld(s.keySessions(mux, s.keySlots(mux, mux))))))))))))))))
 }
 
 // responsesOverHTTP answers a GET on /v1/responses. A WebSocket upgrade

@@ -4,9 +4,18 @@ const { chromium, webkit } = require("playwright");
 const { fixture } = require("./fixtures/caller-keys.cjs");
 const { strings } = require("./strings.cjs");
 const { reach } = require("./reader.cjs");
+async function openDisclosure(page, id) {
+  if (await page.locator(`#${id}`).getAttribute("open") !== null) return;
+  const summary = page.locator(`#${id} > summary`);
+  await reach(page, summary);
+  await summary.click();
+}
 async function click(page, locator) {
   const closed = locator.locator('xpath=ancestor::details[not(@open)]');
-  for (const detail of await closed.all()) await detail.locator(':scope > summary').click();
+  for (const detail of await closed.elementHandles()) {
+    // Opening an outer disclosure changes the set of closed ancestors.
+    await openDisclosure(page, await detail.getAttribute("id"));
+  }
   await reach(page, locator); await locator.click();
 }
 // WebKit can acknowledge a viewport change before delivering resize/layout.
@@ -36,9 +45,12 @@ function wanFixture(lang, events) {
   const state = { state: "stopped", endpoint: "", error: "", runtimeAvailable: false, controllable: true, keys: [],
     auth: { state: "signed_out", error: "", userCode: "", verificationURI: "", expiresAt: "0001-01-01T00:00:00Z", attemptID: 0, storage: "memory", storageAvailable: true } };
   let serial = 0, attempt = 0, failure = "", modelFailure = false, modelState;
+  const settings = { lang, theme: "light", tray: "panel", keepAwake: false, keepAwakeDisplay: false, proxy: "", redact: false, noStats: true };
+  const settingsFailures = new Map();
   const secrets = new Map();
   return {
-    state,
+    state, settings,
+    failSettings(method, message) { settingsFailures.set(method, message); },
     ready() { state.runtimeAvailable = true; this.signedIn(); },
     code() { Object.assign(state.auth, { state: "awaiting_authorization", userCode: "ABCD-EFGH", verificationURI: "https://github.com/login/device", expiresAt: new Date(Date.now() + 900000).toISOString() }); },
     signedIn() { Object.assign(state.auth, { state: "signed_in", userCode: "", verificationURI: "", expiresAt: new Date(Date.now() + 28800000).toISOString(), renewal: { state: "scheduled", nextAttemptAt: new Date(Date.now() + 28500000).toISOString() } }); },
@@ -47,6 +59,20 @@ function wanFixture(lang, events) {
     failModels() { modelFailure = true; },
     route: async (route) => {
       const request = route.request(), path = new URL(request.url()).pathname;
+      if (path === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = ${JSON.stringify(settings)};` });
+      if (path === "/api/state") return route.fulfill({ json: { agents: [], profiles: [], settings } });
+      if (path === "/api/settings") {
+        const method = request.method(), body = method === "POST" ? request.postDataJSON() : undefined;
+        events.push({ action: method === "POST" ? "settings" : "settings:read", body });
+        if (settingsFailures.has(method)) {
+          const error = settingsFailures.get(method); settingsFailures.delete(method);
+          return route.fulfill({ status: 500, json: { error } });
+        }
+        // Like settingsapi.Merge, an omitted ordinary form field is reset,
+        // not treated as a sparse PATCH. Server-owned settings stay as saved.
+        if (method === "POST") Object.assign(settings, { theme: "", lang: "", tray: "", proxy: "", redact: false, noStats: false, keepAwake: false, keepAwakeDisplay: false }, body);
+        return route.fulfill({ json: settings });
+      }
       if (path === "/api/providers" && modelFailure) return route.fulfill({ status: 500, json: { error: "fixture model read failed" } });
       if (path === "/api/providers" && modelState !== undefined) return route.fulfill({ json: modelState });
       if (path === "/api/open") { events.push({ action: "open", body: request.postDataJSON() }); return route.fulfill({ json: {} }); }
@@ -99,7 +125,7 @@ function wanFixture(lang, events) {
   };
 }
 
-async function open(t, engine, lang, ready = true) {
+async function open(t, engine, lang, ready = true, initialSettings = {}) {
   const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1100, height: 900 }, reducedMotion: "reduce" });
@@ -108,8 +134,16 @@ async function open(t, engine, lang, ready = true) {
   const events = [], errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   const f = wanFixture(lang, events);
+  Object.assign(f.settings, initialSettings);
   if (ready) f.ready();
   await page.route("**/*", f.route);
+  if (process.env.WAN_BREAK_KEEP_AWAKE) await page.route("**/plugins/gateway/wan.js*", async route => {
+    const fs = require("node:fs/promises"), path = require("node:path");
+    const source = await fs.readFile(path.resolve(__dirname, "../assets/plugins/gateway/wan.js"), "utf8");
+    const broken = source.replace('keepAwake: value !== "off"', 'keepAwake: false');
+    assert.notEqual(broken, source, "mutation must remove enabled keep-awake persistence");
+    await route.fulfill({ contentType: "text/javascript", body: broken });
+  });
   if (process.env.WAN_BREAK_STALE) await page.route("**/plugins/gateway/wan.js*", async (route) => {
     const fs = require("node:fs/promises"), path = require("node:path");
     const source = await fs.readFile(path.resolve(__dirname, "../assets/plugins/gateway/wan.js"), "utf8");
@@ -131,7 +165,7 @@ async function open(t, engine, lang, ready = true) {
     window.wanFocus = [];
     const focus = HTMLElement.prototype.focus;
     HTMLElement.prototype.focus = function (opts) {
-      if (this.closest("#wanKeys, #modal")) wanFocus.push(opts?.preventScroll === true);
+      if (this.closest("#wanKeys, #wanKeepAwakeRow, #modal")) wanFocus.push(opts?.preventScroll === true);
       return focus.call(this, opts);
     };
   });
@@ -139,6 +173,149 @@ async function open(t, engine, lang, ready = true) {
   await page.goto("http://magpie.test/?view=wan");
   await page.waitForFunction(() => document.querySelector("#wanStatus")?.dataset.state === "stopped");
   return { page, f, word, events, errors };
+}
+
+const awakeLabel = "Keep awake · shared with General";
+const awakeHelp = "WAN already requests idle-sleep prevention while hosting. General Keep awake also covers agent tasks; Screen on too keeps the display on.";
+const awakeLimits = "Cannot prevent explicit sleep, hibernation or forced suspension. Never changes OS power settings.";
+const awakeButton = (page, value) => page.locator(`[data-wan-awake="${value}"]`);
+const awakeDone = page => page.waitForFunction(() => document.querySelector("#wanKeepAwake").getAttribute("aria-busy") === "false");
+
+for (const engine of engines) for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
+  test(`${engine} ${lang}: WAN shared keep-awake persists Off, On and display without overwriting latest preferences`, async t => {
+    const { page, f, word, events, errors } = await open(t, engine, lang, true, { keepAwake: true, keepAwakeDisplay: true });
+    assert.equal(await page.locator("[data-wan-awake]").count(), 3, "WAN exposes all three shared keep-awake choices");
+    for (const [id, text] of [["wanKeepAwakeLabel", awakeLabel], ["wanKeepAwakeHelp", awakeHelp], ["wanKeepAwakeLimits", awakeLimits]]) assert.equal(await page.locator("#" + id).textContent(), word(text));
+    for (const [value, name] of [["off", "Off"], ["on", "On"], ["display", "Screen on too"]]) assert.equal(await awakeButton(page, value).textContent(), word(name));
+    assert.equal(await awakeButton(page, "display").isChecked(), true, "initial UI uses the boot/state global preference without a settings request");
+    assert.equal(events.filter(e => e.action === "settings:read").length, 0);
+    await page.evaluate(() => pollWAN());
+    assert.equal(events.filter(e => e.action === "settings:read").length, 0, "WAN polling adds no settings HTTP reads");
+    await click(page, awakeButton(page, "off")); await awakeDone(page);
+    assert.equal(f.settings.keepAwake, false); assert.equal(f.settings.keepAwakeDisplay, false);
+    // renderSettings also imports Sync's read-only rows. Let their paired
+    // reads finish before destroying this document, especially in WebKit.
+    await page.locator("#view-settings .auto-backup").first().waitFor({ state: "attached" });
+    await page.reload();
+    await page.waitForFunction(() => !document.querySelector('[data-wan-awake="off"]').disabled);
+    assert.equal(await awakeButton(page, "off").isChecked(), true, "disabled preference survives reload");
+    // Settings was previously drawn with On, but state now says Off. A
+    // savePrefs delta against that old base would silently discard this On.
+    await page.evaluate(() => { prefsBase = { ...prefsBase, keepAwake: true, keepAwakeDisplay: false }; });
+    Object.assign(f.settings, { proxy: "http://proxy-fixture.invalid:8080", redact: true, tray: "window" });
+    await openDisclosure(page, "wanHostingDetails");
+    await reach(page, awakeButton(page, "on"));
+    const before = await page.locator("#view-wan").evaluate(e => e.scrollTop);
+    const button = await awakeButton(page, "on").elementHandle();
+    await awakeButton(page, "on").click(); await awakeDone(page);
+    assert.equal(f.settings.keepAwake, true, "On is saved despite the stale Settings-page base");
+    assert.equal(f.settings.keepAwakeDisplay, false, "On allows the display to turn off");
+    assert.equal(await awakeButton(page, "on").isChecked(), true);
+    const posted = events.filter(e => e.action === "settings").at(-1).body;
+    assert.equal(posted.proxy, "http://proxy-fixture.invalid:8080"); assert.equal(posted.redact, true); assert.equal(posted.tray, "window"); assert.equal(posted.noStats, true);
+    assert.equal(await button.evaluate(e => e === document.querySelector('[data-wan-awake="on"]')), true, "save keeps the focused control node");
+    assert.equal(await awakeButton(page, "on").evaluate(e => e === document.activeElement), true, "save restores focus only if disabling removed it");
+    assert(Math.abs(await page.locator("#view-wan").evaluate(e => e.scrollTop) - before) <= 1, "saving never scrolls WAN");
+    assert.equal(await page.locator('#keepAwakeSegs [data-seg="on"]').getAttribute("aria-pressed"), "true", "General reflects the successful shared save");
+    // renderSettings also imports Sync's read-only rows. Let their paired
+    // reads finish before destroying this document, especially in WebKit.
+    await page.locator("#view-settings .auto-backup").first().waitFor({ state: "attached" });
+    await page.reload();
+    await page.waitForFunction(() => !document.querySelector('[data-wan-awake="on"]').disabled);
+    assert.equal(await awakeButton(page, "on").isChecked(), true, "enabled preference survives reload");
+    await click(page, awakeButton(page, "display")); await awakeDone(page);
+    assert.equal(f.settings.keepAwake, true); assert.equal(f.settings.keepAwakeDisplay, true);
+    assert.equal(await page.evaluate(() => state.settings.keepAwake && state.settings.keepAwakeDisplay && prefs.keepAwakeDisplay), true);
+    assert.equal(await page.locator('#keepAwakeSegs [data-seg="display"]').getAttribute("aria-pressed"), "true");
+    const reads = events.filter(e => e.action === "settings:read").length;
+    await page.evaluate(() => { state.settings = { ...state.settings, keepAwake: false, keepAwakeDisplay: false }; });
+    await page.evaluate(() => pollWAN());
+    assert.equal(await awakeButton(page, "off").isChecked(), true, "the existing WAN poll follows a global state update");
+    assert.equal(events.filter(e => e.action === "settings:read").length, reads);
+    for (const width of [1100, 420, 360]) {
+      await resizeWAN(page, width);
+      const bounds = await page.locator("#wanKeepAwakeRow").evaluate(e => {
+        const row = e.getBoundingClientRect();
+        return { overflow: e.scrollWidth - e.clientWidth, doc: document.documentElement.scrollWidth - innerWidth,
+          inside: [...e.querySelectorAll("button")].every(b => { const r = b.getBoundingClientRect(); return r.left >= row.left && r.right <= row.right; }) };
+      });
+      assert(bounds.overflow <= 1 && bounds.doc <= 1 && bounds.inside, JSON.stringify({ lang, width, ...bounds }));
+    }
+    assert.equal(await page.locator("#view-wan select").count(), 0);
+    assert.equal(events.some(e => e.action === "wan:start"), false, "setting a preference never starts WAN");
+    assert.equal(await page.evaluate(() => wanFocus.every(Boolean)), true);
+    assert.deepEqual(errors, []);
+  });
+
+  test(`${engine} ${lang}: WAN shared keep-awake rolls back failed reads and saves and locks unknown ownership`, async t => {
+    const { page, f, events, errors } = await open(t, engine, lang);
+    f.failSettings("GET", "fixture settings read failed");
+    await click(page, awakeButton(page, "on")); await awakeDone(page);
+    assert.equal(await awakeButton(page, "off").isChecked(), true);
+    assert.equal(events.some(e => e.action === "settings"), false, "a failed latest-settings read writes nothing");
+    assert.equal(await page.locator("#wanKeepAwakeProblem").textContent(), "fixture settings read failed");
+    await click(page, awakeButton(page, "on")); await awakeDone(page);
+    assert.equal(await awakeButton(page, "on").isChecked(), true);
+    f.failSettings("POST", "fixture settings save failed");
+    await click(page, awakeButton(page, "display")); await awakeDone(page);
+    assert.equal(await awakeButton(page, "on").isChecked(), true, "failed display choice leaves the saved On preference selected");
+    assert.equal(f.settings.keepAwakeDisplay, false);
+    assert.equal(await page.evaluate(() => !!state.settings.keepAwakeDisplay || !!prefs.keepAwakeDisplay), false);
+    assert.equal(await page.locator('#keepAwakeSegs [data-seg="on"]').getAttribute("aria-pressed"), "true", "failed save never updates General's controls");
+    assert.equal(await page.locator("#wanKeepAwakeProblem").textContent(), "fixture settings save failed");
+    f.state.controllable = false; await page.evaluate(() => pollWAN());
+    assert.equal(await page.locator("[data-wan-awake]:disabled").count(), 3);
+    const posts = events.filter(e => e.action === "settings").length;
+    await awakeButton(page, "off").evaluate(e => e.click());
+    assert.equal(events.filter(e => e.action === "settings").length, posts);
+    f.state.controllable = true; f.fail("fixture WAN status unavailable"); await page.evaluate(() => pollWAN());
+    assert.equal(await page.locator("[data-wan-awake]:disabled").count(), 3, "stale WAN state cannot change global settings");
+    await page.evaluate(() => pollWAN());
+    assert.equal(await awakeButton(page, "off").isEnabled(), true);
+    await page.evaluate(() => { prefsBusy++; }); await page.evaluate(() => pollWAN());
+    assert.equal(await page.locator("[data-wan-awake]:disabled").count(), 3, "another settings save locks the shared control");
+    await page.evaluate(() => { prefsBusy--; }); await page.evaluate(() => pollWAN());
+    assert.equal(await awakeButton(page, "off").isEnabled(), true);
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const engine of engines) for (const method of ["GET", "POST"]) {
+  test(`${engine}: WAN shared keep-awake rejects a late settings ${method} after navigation`, async t => {
+    const { page, f, events, errors } = await open(t, engine, "en");
+    await page.evaluate(method => {
+      const fetch0 = window.fetch;
+      window.awakeHeld = false;
+      window.fetch = async (...args) => {
+        const response = await fetch0(...args);
+        if (new URL(args[0], location.href).pathname !== "/api/settings" || args[1].method !== method || awakeHeld) return response;
+        const body = await response.text(); awakeHeld = true;
+        await new Promise(resolve => { window.releaseAwake = resolve; });
+        return new Response(body, { status: response.status, headers: response.headers });
+      };
+      const button = document.querySelector('[data-wan-awake="on"]'), save = button.onclick;
+      button.onclick = () => window.awakeFinished = save();
+    }, method);
+    t.after(() => page.evaluate(() => window.releaseAwake?.()).catch(() => {}));
+    await click(page, awakeButton(page, "on")); await page.waitForFunction(() => awakeHeld);
+    assert.equal(await page.locator("[data-wan-awake]:disabled").count(), 3, "the explicit read and write are one guarded save");
+    // A newer Settings read must win over the fully received response held
+    // above: aborting a network request alone cannot guard this ordering.
+    f.settings.keepAwake = false; f.settings.proxy = "http://newer-fixture.invalid:8080";
+    await click(page, page.locator("#prefs"));
+    await page.waitForFunction(() => document.querySelector("#view-wan").hidden && document.querySelector('#keepAwakeSegs [data-seg="off"]')?.getAttribute("aria-pressed") === "true");
+    // loadSettings rightly rejects a read that overlaps a pending write;
+    // represent a newer accepted settings state without invoking live APIs.
+    await page.evaluate(() => { prefs = state.settings = { ...state.settings, keepAwake: false, keepAwakeDisplay: false, proxy: "http://newer-fixture.invalid:8080" }; });
+    await page.evaluate(() => { releaseAwake(); return awakeFinished; });
+    assert.equal(events.filter(e => e.action === "settings").length, method === "GET" ? 0 : 1, "navigation during GET cannot start a later POST");
+    assert.equal(await page.evaluate(() => prefs.keepAwake || state.settings.keepAwake), false, "late replies cannot replace newer shared settings");
+    assert.equal(await page.evaluate(() => prefs.proxy), "http://newer-fixture.invalid:8080");
+    await click(page, page.locator('#nav [data-view="wan"]'));
+    await page.waitForFunction(() => !document.querySelector('[data-wan-awake="off"]').disabled);
+    assert.equal(await awakeButton(page, "off").isChecked(), true);
+    assert.deepEqual(errors, []);
+  });
 }
 
 for (const engine of engines) for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
@@ -362,8 +539,9 @@ for (const engine of engines) for (const lang of ["en", "zh", "zh-TW", "ja", "de
     f.signedIn();
     f.state.auth.expiresAt = new Date(now + 125 * 60000).toISOString();
     await page.evaluate(() => pollWAN());
+    await openDisclosure(page, "wanHostingDetails");
     assert.equal(await page.locator("#wanRenewalState").textContent(), word("Automatic WAN renewal active"));
-    assert.equal(await page.locator("#wanAuthExpiresAt").isVisible(), true, "the current credential deadline stays visible without opening a disclosure");
+    assert.equal(await page.locator("#wanAuthExpiresAt").isVisible(), true, "hosting details show the current credential deadline directly");
     const format = (key, values) => word(key).replace(/\{(\w+)\}/g, (_, k) => values[k]);
     assert.equal(await page.locator("#wanAuthRemaining").textContent(), format("Expires in {hours}h {minutes}m", { hours: 2, minutes: 5 }));
     assert.equal(await page.locator("#wanAuthExpiresAt").getAttribute("datetime"), f.state.auth.expiresAt);
@@ -407,6 +585,7 @@ for (const engine of engines) for (const lang of ["en", "zh", "zh-TW", "ja", "de
   test(`${engine} ${lang}: WAN health reflects scheduled, retrying and refused renewal`, async (t) => {
     const { page, f, word, events, errors } = await open(t, engine, lang);
     assert.equal(await page.locator("#wanRenewalState").textContent(), word("Automatic WAN renewal active"));
+    await openDisclosure(page, "wanHostingDetails");
     assert.equal(await page.locator("#wanRenewalNextRow").isVisible(), true);
     assert.equal(await page.locator("#wanRenewalNext").getAttribute("datetime"), f.state.auth.renewal.nextAttemptAt);
     f.state.auth.renewal = { state: "retrying", nextAttemptAt: new Date(Date.now() + 30000).toISOString() };
@@ -440,6 +619,7 @@ for (const engine of engines) for (const lang of ["en", "zh", "zh-TW", "ja", "de
 
   test(`${engine} ${lang}: WAN client examples choose model, API and shell without reading a secret`, async (t) => {
     const { page, f, word, events, errors } = await open(t, engine, lang);
+    await openDisclosure(page, "wanExamples");
     await page.locator("#wanPickModel").waitFor({ state: "visible" });
     await page.waitForFunction(() => !document.querySelector("#wanPickModel").disabled);
     await click(page, page.locator("#wanPickModel"));
@@ -569,7 +749,7 @@ for (const engine of engines) test(`${engine}: a held WAN model response cannot 
     window.modelHeld = false; window.modelParsed = false;
     window.fetch = async function (...args) {
       const response = await fetch0.apply(this, args);
-      if (String(args[0]) !== "/api/providers" || modelHeld) return response;
+      if (new URL(args[0], location.href).pathname !== "/api/providers" || modelHeld) return response;
       const body = await response.text(); modelHeld = true;
       await new Promise(resolve => { window.releaseModel = resolve; });
       const held = new Response(body, { status: response.status, headers: response.headers });
@@ -688,7 +868,7 @@ for (const engine of engines) test(`${engine}: held WAN auth start keeps polling
     window.authHeld = false;
     window.fetch = async (...args) => {
       const response = await fetch0(...args);
-      if (String(args[0]) === "/api/wan/auth/start") {
+      if (new URL(args[0], location.href).pathname === "/api/wan/auth/start") {
         const body = await response.text();
         authHeld = true;
         await new Promise((resolve) => { window.releaseAuth = resolve; });
@@ -727,7 +907,7 @@ for (const engine of engines) test(`${engine}: hidden WAN authorization continue
     window.authHeld = false;
     window.fetch = async (...args) => {
       const response = await fetch0(...args);
-      if (String(args[0]) === "/api/wan/auth/start") {
+      if (new URL(args[0], location.href).pathname === "/api/wan/auth/start") {
         const body = await response.text(); authHeld = true;
         await new Promise((resolve) => { window.releaseAuth = resolve; });
         return new Response(body, { status: response.status, headers: response.headers });
@@ -762,7 +942,7 @@ for (const engine of engines) test(`${engine}: persisted page restoration resume
     const fetch0 = window.fetch;
     window.restoreReads = 0;
     window.fetch = function (...args) {
-      if (String(args[0]) === "/api/wan") restoreReads++;
+      if (new URL(args[0], location.href).pathname === "/api/wan") restoreReads++;
       return fetch0.apply(this, args);
     };
   });
@@ -840,7 +1020,7 @@ for (const engine of engines) test(`${engine}: a pre-hide WAN action cannot repl
     window.actionHeld = false;
     window.fetch = async (...args) => {
       const response = await fetch0(...args);
-      if (String(args[0]) === "/api/wan/start") {
+      if (new URL(args[0], location.href).pathname === "/api/wan/start") {
         const body = await response.text();
         window.actionHeld = true;
         await new Promise((r) => { window.releaseAction = r; });
@@ -948,7 +1128,7 @@ for (const engine of engines) test(`${engine}: WAN polling is canceled off-page 
     window.holdWAN = false; window.heldWAN = false;
     window.fetch = async (...args) => {
       const response = await fetch(...args);
-      if (holdWAN && String(args[0]) === "/api/wan") {
+      if (holdWAN && new URL(args[0], location.href).pathname === "/api/wan") {
         const body = await response.text();
         holdWAN = false; heldWAN = true;
         await new Promise((resolve) => { window.releaseWAN = resolve; });
@@ -1093,6 +1273,7 @@ for (const engine of engines) for (const theme of ["light", "dark"]) {
     f.ready();await page.evaluate(()=>pollWAN());
     assert.equal(await page.locator("#wanRuntimeDetails").isVisible(),false);
     await resizeWAN(page,1400);
+    await openDisclosure(page, "wanHostingDetails");
     const geometry=await page.locator("#view-wan").evaluate(e=>{const a=e.querySelector(".wan-session-card").getBoundingClientRect(),q=e.querySelector(".wan-quota-card").getBoundingClientRect();return {account:a.x,quota:q.x,delta:Math.abs(a.y-q.y),overflow:e.scrollWidth-e.clientWidth};});
     assert(geometry.account<geometry.quota && geometry.delta<1,"desktop account and quota follow the approved order");
     assert(geometry.overflow<=1,"WAN dashboard fits its container");
@@ -1155,5 +1336,59 @@ for (const engine of engines) for (const lang of ['en','zh','zh-TW','ja','de']) 
     assert.equal(await page.locator('#wanStart').isEnabled(),true);
     assert.equal(events.some(e=>e.action==='wan:start'),false);
     assert.deepEqual(errors,[]);
+  });
+}
+
+for (const engine of engines) for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
+  test(`${engine} ${lang}: WAN dashboard puts live access first and never copies a reconnecting address`, async t => {
+    const { page, f, word, events, errors } = await open(t, engine, lang);
+    f.state.state = "running"; f.state.endpoint = endpoint;
+    await page.evaluate(() => pollWAN());
+    assert.equal(await page.locator("#wanEndpoint .copy").isEnabled(), true);
+    await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === "/api/copy"), click(page, page.locator("#wanEndpoint .copy"))]);
+    assert.deepEqual(events.filter(e => e.action === "clipboard").map(e => e.body.text), [endpoint]);
+    f.state.state = "reconnecting";
+    await page.evaluate(() => pollWAN());
+    assert.equal(await page.locator("#wanEndpoint code").textContent(), endpoint);
+    assert.equal(await page.locator("#wanEndpoint .copy").isDisabled(), true);
+    assert.equal(await page.locator("#wanEndpoint .copy").evaluate(button => {
+      // A queued click can reach the handler after the state changed.
+      const event = new MouseEvent("click", { bubbles: true });
+      const fetch0 = window.fetch;
+      let copied = false;
+      window.fetch = () => { copied = true; return Promise.resolve(new Response("{}")); };
+      try { button.onclick(event); return copied; }
+      finally { window.fetch = fetch0; }
+    }), false);
+    assert.equal(await page.locator("#wanStop").isEnabled(), true);
+    assert.equal(await page.locator("#wanStart").isVisible(), false);
+    assert.equal(await page.locator("#wanAddressPaused").isVisible(), true);
+    f.state.state = "running";
+    await page.evaluate(() => pollWAN());
+    assert.equal(await page.locator("#wanEndpoint .copy").isEnabled(), true);
+    assert.equal(await page.locator("#wanAddressPaused").isVisible(), false);
+    assert.equal(await page.locator("#wanKeysDetails").getAttribute("open"), null);
+    assert.equal(await page.locator("#wanHostingDetails").getAttribute("open"), null);
+    assert.equal(await page.locator(".wan-link-path li").count(), 3);
+    assert.equal(await page.locator("#wanConnect").evaluate(e => Boolean(e.compareDocumentPosition(document.querySelector("#wanHostingDetails")) & Node.DOCUMENT_POSITION_FOLLOWING)), true);
+    f.fail("fixture WAN read failed");
+    await page.evaluate(() => pollWAN());
+    assert.equal(await page.locator("#wanEndpoint .copy").count(), 0);
+    assert.equal(await page.locator("#wanEndpoint code").textContent(), word("WAN address not confirmed"));
+    assert.equal(await page.locator("#wanStart").isVisible(), false);
+    await click(page, page.locator("#wanRefreshStatus"));
+    await page.waitForFunction(() => document.querySelector("#wanStatus").dataset.state === "running");
+    f.state.state = "stopped"; f.state.auth.state = "expired"; f.state.endpoint = "";
+    await page.evaluate(() => pollWAN());
+    assert.equal(await page.locator("#wanState").textContent(), word("WAN sign-in expired"));
+    assert.equal(await page.locator("#wanStart").isVisible(), false);
+    await click(page, page.locator("#wanSignInAgain"));
+    assert.equal(await page.locator("#wanLogin").isVisible(), true);
+    f.signedIn();
+    await page.evaluate(() => pollWAN());
+    assert.equal(await page.locator("#wanState").textContent(), word("Ready to start WAN"));
+    assert.equal(await page.locator("#wanStart").isEnabled(), true);
+    assert.equal(events.some(e => e.action === "wan:start" || e.action.startsWith("wan:auth/")), false);
+    assert.deepEqual(errors, []);
   });
 }

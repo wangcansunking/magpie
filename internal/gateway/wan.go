@@ -22,13 +22,59 @@ func wanRequest(r *http.Request) bool {
 	return remote
 }
 
+// WAN opts in by exact method/path pattern. Ordinary route additions do
+// not change the public surface, and removed patterns are not registered.
+var wanPublicPatterns = map[string]struct{}{
+	"GET /v1/models":                 {},
+	"GET /models":                    {},
+	"GET /v1/models/{id...}":         {},
+	"GET /muse-code/models":          {},
+	"POST /v1/chat/completions":      {},
+	"POST /chat/completions":         {},
+	"POST /v1/responses":             {},
+	"POST /responses":                {},
+	"GET /v1/responses":              {},
+	"GET /responses":                 {},
+	"POST /v1/messages":              {},
+	"POST /messages":                 {},
+	"POST /v1/messages/count_tokens": {},
+	"POST /v1/images/generations":    {},
+	"POST /images/generations":       {},
+	"POST /v1/images/edits":          {},
+	"POST /images/edits":             {},
+	"POST /v1/embeddings":            {},
+	"POST /embeddings":               {},
+	"POST /v1/rerank":                {},
+	"POST /rerank":                   {},
+	"POST /v1/decisions":             {},
+	"POST /decisions":                {},
+	"POST /v1/audio/transcriptions":  {},
+	"POST /audio/transcriptions":     {},
+	"POST /v1/audio/translations":    {},
+	"POST /audio/translations":       {},
+	"POST /v1/audio/speech":          {},
+	"POST /audio/speech":             {},
+	"POST /v1/videos":                {},
+	"POST /videos":                   {},
+	"GET /v1/videos/{id}":            {},
+	"GET /videos/{id}":               {},
+	"GET /v1/videos/{id}/content":    {},
+	"GET /videos/{id}/content":       {},
+	"GET /v1beta/models":             {},
+	"POST /v1beta/models/{call...}":  {},
+}
+
+func wanPublicRoute(pattern string) bool {
+	_, ok := wanPublicPatterns[pattern]
+	return ok
+}
+
 // WANHandler serves only the inference routes, always with a WAN key. It
 // has no dependency on the ordinary listener, sharing, or proxy trust.
 // The owner of its listener controls lifetime; stopping a key applies to
 // new requests while already authenticated streams finish normally.
 func (s *Server) WANHandler() http.Handler {
-	mux := &routeMux{ServeMux: http.NewServeMux()}
-	s.inferenceRoutes(mux)
+	mux := s.clientRoutes(wanPublicRoute)
 	return wanSurface(mux.ServeMux, wanGuard(s.apiHandler(mux)))
 }
 
@@ -50,7 +96,7 @@ func wanSurface(mux *http.ServeMux, next http.Handler) http.Handler {
 			probe.Method = r.Header.Get("Access-Control-Request-Method")
 		}
 		_, pattern := mux.Handler(probe)
-		if pattern == "" {
+		if !wanPublicRoute(pattern) {
 			wanNotFound(w, r)
 			return
 		}

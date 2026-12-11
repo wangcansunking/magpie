@@ -3,8 +3,9 @@
 // went to sleep in the middle of an agent's task). With settings.KeepAwake
 // on, the magpie serving the gateway holds the system's sleep off while a
 // request is in flight, an agent's turn runs a tool its last reply asked
-// for (a build, the tests: up to an hour, aooo_han on X), or a request
-// ended less than Grace ago, and lets go once it is idle. Only the
+// for (a build, the tests: up to an hour, aooo_han on X), a request
+// ended less than Grace ago, or WAN is starting, hosting or reconnecting.
+// It lets go once these are idle. Only the
 // system's sleep of its own is held off: the display still turns off, unless
 // settings.KeepAwakeDisplay asks for it to stay on too (#975, Hu9956: an
 // agent recording the screen to check its work found it locked), and
@@ -54,7 +55,7 @@ const (
 
 // State is what the gateway has in flight, as Keep needs to know it.
 type State struct {
-	Busy bool      // a request in flight or a turn waiting on tools
+	Busy bool      // a request, a turn waiting on tools, or WAN hosting
 	Last time.Time // when the last request ended
 	// Shared: other computers send their agents' requests here (sharing
 	// on the network, or a gateway listening beyond loopback). Their next
@@ -71,7 +72,7 @@ func want(st State, now time.Time) bool {
 	return st.Busy || st.Shared || (!st.Last.IsZero() && now.Sub(st.Last) < Grace)
 }
 
-// Keep holds sleep off as far as level says while state says the agents are
+// Keep holds sleep off as far as level says while state says the gateway is
 // at work, until ctx ends. A level changed while held is taken anew.
 func Keep(ctx context.Context, level func() Level, state func() State) {
 	var release func()
@@ -81,7 +82,7 @@ func Keep(ctx context.Context, level func() Level, state func() State) {
 			release()
 			release = nil
 			held = Off
-			log.Print("awake: the agents are idle; the computer may sleep again")
+			log.Print("awake: the gateway is idle; the computer may sleep again")
 		}
 	}
 	defer let()
@@ -107,9 +108,9 @@ func Keep(ctx context.Context, level func() Level, state func() State) {
 					if st.Shared && !st.Busy {
 						log.Print("awake: the gateway is shared; keeping the computer from sleeping while it is")
 					} else if l == Display {
-						log.Print("awake: agents at work; keeping the computer from sleeping and its display on")
+						log.Print("awake: gateway at work; keeping the computer from sleeping and its display on")
 					} else {
-						log.Print("awake: agents at work; keeping the computer from sleeping")
+						log.Print("awake: gateway at work; keeping the computer from sleeping")
 					}
 				}
 			}

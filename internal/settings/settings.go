@@ -1018,7 +1018,8 @@ type Settings struct {
 	RestoreOnQuit bool `json:"restoreOnQuit,omitempty"`
 	// KeepAwake keeps this computer from going to sleep by itself while
 	// agents work through the gateway and for a while after (xiao_wang24004
-	// on X; internal/awake). This computer's own (KeepOwn).
+	// on X; internal/awake), or WAN is starting, hosting or reconnecting.
+	// General and WAN share this computer's own choice (KeepOwn).
 	KeepAwake bool `json:"keepAwake,omitempty"`
 	// NoWSLAgents stops magpie looking in WSL on its own, on Windows
 	// (#1264): no distro is listed or probed for agents, their sessions or

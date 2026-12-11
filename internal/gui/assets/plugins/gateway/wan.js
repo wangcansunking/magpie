@@ -3,7 +3,12 @@
 function registerWANPage(ctx) {
   let page, snapshot = null, fresh = false, busy = "", draft = null, suspended = false, remember = false;
   let generation = 0, actionID = 0, visibilityID = 0, statusVersion = 0, read = null, timer = null, cleanup = null, keysDrawn = "", problem = "";
-  let recoveryTimer = null, retryDue = 0;
+  let recoveryTimer = null, retryDue = 0, lastAuth = "";
+  let awakeSaving = false, awakeProblem = "";
+  const awakeChoices = [["off", "Off"], ["on", "On"], ["display", "Screen on too"]];
+  const awakePrefs = () => state?.settings || prefs || window.bootPrefs || {};
+  const awakeChoice = () => !awakePrefs().keepAwake ? "off" : awakePrefs().keepAwakeDisplay ? "display" : "on";
+  const canSaveAwake = () => canChange() && !awakeSaving && !prefsBusy && !prefsQueued;
   let client = "claude", platform = /Win/i.test(navigator.platform) ? "powershell" : "bash", model = "";
   let modelChoices = "";
 
@@ -13,6 +18,8 @@ function registerWANPage(ctx) {
   const mounted = () => page?.isConnected && !!page.querySelector("#wanClientType") && !!page.querySelector("#wanStatus");
   const visible = () => !suspended && mounted() && !page.hidden && !document.hidden;
   const canChange = () => fresh && snapshot?.controllable && !busy;
+  const shownEndpoint = () => fresh && ["running", "reconnecting"].includes(snapshot?.state) ? snapshot.endpoint || "" : "";
+  const canCopyEndpoint = () => visible() && snapshot?.state === "running" && !!shownEndpoint();
   const canEditKeys = () => canChange() && !snapshot?.keysError;
   const pollingAction = () => ["start", "stop", "auth/start", "auth/cancel", "auth/logout", "runtime/install"].includes(busy);
   const authorizing = () => ["requesting_code", "awaiting_authorization", "awaiting_browser"].includes(snapshot?.auth?.state);
@@ -131,9 +138,54 @@ function registerWANPage(ctx) {
     }
   }
   const keyAction = (name, body) => action("keys/" + name, body);
+  function renderAwake() {
+    const choice = awakeChoice();
+    for (const [value] of awakeChoices) {
+      const button = page.querySelector(`[data-wan-awake="${value}"]`);
+      button.setAttribute("aria-checked", String(value === choice));
+      button.tabIndex = value === choice ? 0 : -1;
+    }
+    $("#wanKeepAwake").setAttribute("aria-busy", String(awakeSaving));
+    $("#wanKeepAwakeProblem").textContent = t(awakeProblem);
+    $("#wanKeepAwakeProblem").hidden = !awakeProblem;
+  }
+  async function saveKeepAwake(value) {
+    if (!visible() || !canSaveAwake() || value === awakeChoice()) return;
+    const opened = visibilityID, row = $("#wanKeepAwakeRow"), since = prefsWrites;
+    const focused = row.contains(document.activeElement) ? document.activeElement : null;
+    const current = () => opened === visibilityID && visible() && row === page.querySelector("#wanKeepAwakeRow") && fresh && snapshot?.controllable;
+    awakeSaving = true; awakeProblem = "";
+    renderAwake(); controls();
+    try {
+      // POST /settings is a whole Settings form, not a sparse patch. Read at
+      // the explicit click so a stale Settings-page base cannot undo this
+      // choice or overwrite unrelated preferences changed outside the page.
+      const saved = await writingPrefs((async () => {
+        const latest = await api("settings");
+        if (!current() || prefsWrites !== since + 1 || prefsBusy !== 1) return null;
+        if (!latest || typeof latest !== "object" || Array.isArray(latest)) throw new Error("Unable to read Keep awake settings. Try again.");
+        return api("settings", { ...prefsKeep(latest), keepAwake: value !== "off", keepAwakeDisplay: value === "display" });
+      })());
+      // writingPrefs counts both ends. Navigation, a remount or another
+      // settings write makes this reply too old to publish, even if saved.
+      if (!saved || !current() || !prefsSettled(since + 2)) return;
+      prefs = saved;
+      if (state) state.settings = saved;
+      renderSettings();
+    } catch (e) {
+      if (current()) { awakeProblem = e.message; status(t(e.message), "err"); }
+    } finally {
+      awakeSaving = false;
+      if (current()) {
+        renderAwake(); controls();
+        if (focused?.isConnected && document.activeElement === document.body) focused.focus({ preventScroll: true });
+      } else if (visible()) { renderAwake(); controls(); }
+    }
+  }
   function controls() {
     if (!page) return;
     page.setAttribute("aria-busy", String(!!busy));
+    for (const button of page.querySelectorAll("[data-wan-awake]")) button.disabled = !canSaveAwake();
     for (const b of page.querySelectorAll("#wanKeys button, #wanKeys input, #addWANKey")) b.disabled = !canEditKeys();
     if (!canEditKeys() && document.querySelector(".wan-key-menu")) closeProtoMenu();
     const state = snapshot?.state, auth = snapshot?.auth;
@@ -153,7 +205,9 @@ function registerWANPage(ctx) {
     const cancel = $("#wanCancelAuth");
     if (cancel) cancel.disabled = !(canChange() || canInterruptAuth()) || !authorizing();
     $("#wanOpenGitHub").disabled = !(canChange() || canInterruptAuth()) || auth?.state !== "awaiting_authorization" || auth.verificationURI !== deviceURI();
-    $("#wanCopyExample").disabled = !fresh || state !== "running" || !wanModels().some(m => m.id === model);
+    const copyAddress = page.querySelector("#wanEndpoint .copy");
+    if (copyAddress) copyAddress.disabled = !canCopyEndpoint();
+    $("#wanCopyExample").disabled = !canCopyEndpoint() || !wanModels().some(m => m.id === model);
     $("#wanPickModel").disabled = !wanModels().length;
   }
   function renderAuth() {
@@ -319,13 +373,37 @@ function registerWANPage(ctx) {
 
   function renderStatus() {
     const current = fresh ? snapshot?.state : "unknown";
-    $("#wanState").textContent = t(quotaExceeded() ? "Dev Tunnels bandwidth exhausted" : states[current] || states.unknown);
-    $("#wanStateDot").classList.toggle("on", current === "running");
-    $("#wanStatus").dataset.state = current;
-    $("#wanStatus").closest(".wan-status-card").dataset.quota = String(quotaExceeded());
-    $("#wanStart").hidden = ["running", "reconnecting", "starting", "stopping"].includes(current);
+    const auth = fresh ? snapshot?.auth?.state : "";
+    const idle = ["stopped", "failed"].includes(current);
+    const signInAgain = idle && ["expired", "error"].includes(auth) && snapshot?.controllable;
+    const exhausted = quotaExceeded();
+    const label = exhausted ? "Dev Tunnels bandwidth exhausted"
+      : signInAgain ? (auth === "expired" ? "WAN sign-in expired" : "WAN sign-in failed")
+        : current === "stopped" && auth === "signed_in" && snapshot?.controllable && snapshot.runtimeAvailable && !snapshot.keysError ? "Ready to start WAN"
+          : states[current] || states.unknown;
+    const statusRow = $("#wanStatus"), stateLabel = $("#wanState"), icon = $("#wanStateDot");
+    const translated = t(label);
+    if (stateLabel.textContent !== translated) stateLabel.textContent = translated;
+    if (statusRow.dataset.state !== current) statusRow.dataset.state = current;
+    icon.classList.toggle("on", current === "running" && !exhausted);
+    const mark = exhausted || signInAgain ? "!" : ({ running: "✓", stopped: "▷", starting: "…", reconnecting: "↻", stopping: "…", failed: "!" })[current] || "?";
+    if (icon.textContent !== mark) icon.textContent = mark;
+    statusRow.dataset.attention = String(exhausted || signInAgain);
+    $("#wanLinkPath").dataset.state = exhausted ? "blocked" : current;
+    $("#wanLinkPath").setAttribute("aria-label", t("WAN connection path"));
+    statusRow.closest(".wan-status-card").dataset.quota = String(exhausted);
+    $("#wanStart").hidden = !idle || auth !== "signed_in";
     $("#wanStop").hidden = !["running", "reconnecting", "starting", "stopping"].includes(current);
-    const note = quotaExceeded() ? "Public requests are blocked by Microsoft. Your provider sign-in is unaffected."
+    $("#wanSignInAgain").hidden = !signInAgain;
+    $("#wanSignInAgain").disabled = !canChange();
+    $("#wanRefreshStatus").hidden = current !== "unknown" || !problem;
+    $("#wanAddressPaused").hidden = current !== "reconnecting" || !shownEndpoint();
+    // Put first-time sign-in in reach. Polling never reopens a disclosure
+    // the user closed, and reauthorization remains a separate action.
+    if (auth === "signed_out" && auth !== lastAuth && snapshot?.controllable) $("#wanHostingDetails").open = true;
+    if (auth) lastAuth = auth;
+    const note = exhausted ? "Public requests are blocked by Microsoft. Your provider sign-in is unaffected."
+      : signInAgain ? "Sign in again, then start WAN manually."
       : current === "failed" ? "WAN is offline. Review the error before starting again."
       : current === "reconnecting" ? "Connection interrupted. Retrying automatically for up to 5 minutes."
       : current === "starting" ? "Connecting to Microsoft Dev Tunnels…"
@@ -334,7 +412,9 @@ function registerWANPage(ctx) {
       : !fresh ? "Read the WAN status before making changes."
         : snapshot?.auth?.state !== "signed_in" ? "Choose GitHub or Microsoft to authorize Dev Tunnels. Signing in never starts WAN."
           : "Ready to start. Starting WAN publishes a key-protected public endpoint.";
-    $("#wanStatusHelp").textContent = t(snapshot?.keysError && ["stopped", "failed"].includes(current) ? "WAN keys could not be read. Resolve the key error before starting." : note);
+    const help = $("#wanStatusHelp");
+    const description = t(snapshot?.keysError && idle ? "WAN keys could not be read. Resolve the key error before starting." : note);
+    if (help.textContent !== description) help.textContent = description;
     $("#wanProblem").textContent = t(problem || snapshot?.error || "");
     $("#wanProblem").hidden = !$("#wanProblem").textContent || !problem && quotaExceeded() && /429|bandwidth is exhausted/i.test(snapshot?.error || "");
     $("#wanStatusReset").hidden = !quotaExceeded();
@@ -449,15 +529,21 @@ function registerWANPage(ctx) {
     $("#wanExamplePlatform").setAttribute("aria-label", t("WAN example platform"));
     $("#wanModelHelp").textContent = t(modelsProblem ? "Unable to load WAN models. Other WAN controls remain available."
       : !modelCatalog ? "Loading WAN models…" : choices.length ? "Use a WAN key below with a model from your signed-in providers." : "No WAN models are available. Add a provider or sign in to a subscription in Providers.");
-    const endpoint = fresh && ["running", "reconnecting"].includes(snapshot?.state) ? snapshot.endpoint : "https://YOUR_WAN_ENDPOINT";
+    const shown = shownEndpoint();
+    const endpoint = shown || "https://YOUR_WAN_ENDPOINT";
     const base = client === "openai" ? endpoint + "/v1" : endpoint;
     const box = $("#wanEndpoint");
-    if (box.dataset.client !== client || box.dataset.base !== base || box.dataset.locale !== locale) {
-      box.dataset.client = client; box.dataset.base = base; box.dataset.locale = locale;
-      box.replaceChildren(el("code", "", fresh && ["running", "reconnecting"].includes(snapshot?.state) ? base : t("Available after WAN Gateway starts")));
-      if (fresh && ["running", "reconnecting"].includes(snapshot?.state)) {
+    const caption = shown ? base : t(!fresh || snapshot?.state === "unknown" ? "WAN address not confirmed" : "Available after WAN Gateway starts");
+    if (box.dataset.caption !== caption || box.dataset.locale !== locale) {
+      box.dataset.caption = caption; box.dataset.locale = locale;
+      box.replaceChildren(el("code", "", caption));
+      if (shown) {
         const copyAddress = copyBtn(base, t("WAN client address"));
-        copyAddress.append(el("span", "", t("Copy WAN address")));
+        const copyAddressClick = copyAddress.onclick;
+        copyAddress.onclick = ev => { if (canCopyEndpoint()) copyAddressClick(ev); };
+        // The shared copy feedback replaces the icon, not this label.
+        copyAddress.dataset.label = t("Copy WAN address");
+        copyAddress.setAttribute("aria-label", copyAddress.dataset.label);
         box.append(copyAddress);
       }
     }
@@ -475,17 +561,41 @@ function registerWANPage(ctx) {
     // A copied example contains placeholders, never a key read from the backend.
     $("#wanClaudeExample").textContent = example;
   }
-  function render() { renderStatus(); renderAuth(); renderUsage(); renderTunnel(); renderClient(); renderKeys(); controls(); }
+  function render() { renderStatus(); renderAwake(); renderAuth(); renderUsage(); renderTunnel(); renderClient(); renderKeys(); controls(); }
   ctx.slots.add("page", {
     key: "wan", title: "WAN Gateway",
     html: `
 <header class="wan-page-heading"><h1 data-t>WAN Gateway</h1><p class="usage-note wan-intro" data-t>Let remote clients use your models.</p></header>
 <section id="wanRuntimeDetails" class="wan-runtime-details" role="alert" hidden><div class="wan-runtime-status"><span class="wan-runtime-dot" aria-hidden="true"></span><span id="wanRuntimeState"></span></div><div class="row" id="wanInstallRow"><button class="text primary" id="wanInstall" data-t disabled>Install WAN runtime</button></div><p class="usage-note" id="wanRuntimeHelp" data-t>WAN runtime is required before starting. Install it once on this computer.</p></section>
 <section class="list gwcard wan-status-card">
-  <div class="row gw" id="wanStatus" role="status"><span class="dot" id="wanStateDot" aria-hidden="true"></span><div class="who"><div class="name" id="wanState" data-t>WAN status unavailable</div><div class="usage-note" id="wanStatusHelp"></div></div><div class="wan-recovery" id="wanRecovery" hidden><span id="wanRecoveryAttempts"></span><span id="wanRecoveryNext" role="timer" aria-live="off"></span></div><span class="usage-note" id="wanStatusReset" hidden></span><button class="text primary" id="wanStart" data-t disabled>Start</button><button class="text" id="wanStop" data-t disabled>Stop</button></div>
+  <div class="row gw" id="wanStatus"><span id="wanStateDot" aria-hidden="true"></span><div class="who" role="status"><div class="name" id="wanState" data-t>WAN status unavailable</div><div class="usage-note" id="wanStatusHelp"></div></div><div class="wan-actions"><button class="text primary" id="wanStart" data-t disabled hidden>Start hosting</button><button class="text" id="wanStop" data-t disabled hidden>Stop hosting</button><button class="text primary" id="wanSignInAgain" data-t hidden>Sign in again</button><button class="text" id="wanRefreshStatus" data-t hidden>Refresh WAN status</button></div></div>
+  <div class="wan-recovery" id="wanRecovery" hidden><span id="wanRecoveryAttempts"></span><span id="wanRecoveryNext" role="timer" aria-live="off"></span></div>
+  <p class="usage-note" id="wanStatusReset" hidden></p>
 </section>
 <p class="usage-note" id="wanOwnerNote" hidden data-t>This window does not own the gateway. WAN controls are unavailable.</p>
 <p class="usage-note warn" id="wanProblem" role="alert" hidden></p>
+<section class="wan-client-card">
+<ol class="wan-link-path" aria-label="" id="wanLinkPath"><li><svg viewBox="0 0 24 24" width="25" height="25" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="12" rx="2"/><path d="M2 20h20"/></g></svg><span data-t>This computer</span></li><li><svg viewBox="0 0 24 24" width="25" height="25" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18a4 4 0 1 1 1-7.9 5.5 5.5 0 0 1 10.7 1.2A3.4 3.4 0 0 1 18 18Z"/></g></svg><span>Dev Tunnels</span></li><li><svg viewBox="0 0 24 24" width="25" height="25" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3"/><path d="M5 20v-1a7 7 0 0 1 14 0v1M4 10a2 2 0 0 0 0 4m16-4a2 2 0 0 1 0 4"/></g></svg><span data-t>Remote clients</span></li></ol>
+<div class="wan-client-config"><div class="wan-client-tabs" id="wanClientType" role="group"><button class="text" id="wanClientClaude" aria-pressed="true">Claude Code</button><button class="text" id="wanClientOpenAI" aria-pressed="false" data-t>OpenAI-compatible WAN client</button></div>
+<section class="list connect" id="wanConnect"><div class="name" data-t>WAN client address</div><div><div class="val" id="wanEndpoint"></div></div></section>
+<p class="usage-note" id="wanAddressPaused" data-t hidden>Address kept · temporarily unavailable</p>
+<p class="usage-note wan-key-hint" data-t>Use a separate WAN key.</p>
+<details class="wan-disclosure" id="wanExamples"><summary data-t>WAN client example</summary>
+<div class="wan-example-options"><div class="wan-client-tabs" id="wanExamplePlatform" role="group"><button class="text" id="wanPowerShell" aria-pressed="false">PowerShell</button><button class="text" id="wanBash" aria-pressed="false">Bash</button></div><div class="wan-model-picker"><span data-t>Model</span><button class="text" id="wanPickModel" aria-haspopup="menu" aria-expanded="false" disabled></button></div></div>
+<p class="usage-note" id="wanModelHelp"></p>
+<div class="wan-client-example"><div class="wan-example-toolbar"><span class="usage-note" data-t>WAN client example</span><button class="text" id="wanCopyExample" data-t disabled>Copy WAN example</button></div><pre><code id="wanClaudeExample"></code></pre></div>
+<p class="usage-note" data-t>The endpoint is available only while WAN is running. Its address may change if the tunnel expires or is removed.</p></details>
+</div></section>
+<details class="wan-disclosure" id="wanKeysDetails"><summary data-t>WAN key management</summary>
+<section class="wan-keys-card">
+<div class="row-head"><span class="grow"></span><button class="text" id="addWANKey" data-t disabled>Add WAN key</button></div>
+<p class="usage-note wan-assignment" data-t>Use separate WAN keys for different clients. Names are labels, not device binding.</p>
+<p class="usage-note warn" id="wanKeysProblem" role="alert" hidden></p>
+<div class="wan-key-head"><span data-t>Name</span><span data-t>WAN key state</span><span data-t>Masked WAN key</span><span data-t>WAN key actions</span></div>
+<section id="wanKeys"></section>
+<p class="usage-note" data-t>Disabling, rotating or removing a key takes effect on the next request. Streams already started may finish. Stop ends WAN access and its active requests.</p>
+</section></details>
+<details class="wan-disclosure" id="wanHostingDetails"><summary data-t>Hosting details</summary>
 <div class="wan-overview">
 <aside class="wan-setup-card wan-session-card"><div class="row-head"><span class="label" data-t>Dev Tunnels account</span></div>
 <p class="usage-note" id="wanLoginHelp" data-t>Choose GitHub or Microsoft to authorize Dev Tunnels. Signing in never starts WAN.</p>
@@ -507,31 +617,40 @@ function registerWANPage(ctx) {
 <section class="wan-quota-card"><div class="row-head"><span class="label" data-t>Account bandwidth</span></div><div class="wan-quota-value" id="wanQuotaValue"></div><div class="wan-quota-track" id="wanQuotaTrack" role="meter"><span id="wanQuotaFill"></span></div><p class="usage-note" id="wanQuotaState"></p><dl class="wan-session-meta"><div><dt data-t>Reset time</dt><dd id="wanQuotaReset"></dd></div><div><dt data-t>Last checked</dt><dd id="wanQuotaChecked"></dd></div></dl><p class="usage-note warn" id="wanQuotaProblem" role="alert" hidden></p><div class="wan-quota-footer"><button class="text" id="wanRefreshUsage" data-t disabled>Refresh usage</button><p class="usage-note" data-t>Monthly allowance is shared across this account. Changing a model or WAN key does not reset it.</p></div></section>
 </div>
 <section class="wan-tunnel-card"><div class="row-head"><span class="label" data-t>Tunnel</span><span class="grow"></span><button class="text" id="wanNewTunnel" data-t disabled>Use a new tunnel</button></div><p class="usage-note" id="wanTunnelState"></p><dl class="wan-tunnel-grid"><div><dt data-t>Tunnel ID</dt><dd id="wanTunnelID"></dd></div><div><dt data-t>Region</dt><dd id="wanTunnelRegion"></dd></div><div><dt data-t>Port</dt><dd id="wanTunnelPort"></dd></div><div><dt data-t>Account</dt><dd id="wanTunnelAccount"></dd></div></dl><p class="usage-note" data-t>Each account keeps its own tunnel. A new tunnel changes the address and keeps WAN keys.</p></section>
-<section class="wan-client-card">
-<div class="row-head"><span class="label" data-t>Client connection</span></div>
-<div class="wan-client-tabs" id="wanClientType" role="group"><button class="text" id="wanClientClaude" aria-pressed="true">Claude Code</button><button class="text" id="wanClientOpenAI" aria-pressed="false" data-t>OpenAI-compatible WAN client</button></div>
-<section class="list connect" id="wanConnect"><label data-t>WAN client address</label><div><div class="val" id="wanEndpoint"></div></div></section>
-<div class="wan-example-options"><div class="wan-client-tabs" id="wanExamplePlatform" role="group"><button class="text" id="wanPowerShell" aria-pressed="false">PowerShell</button><button class="text" id="wanBash" aria-pressed="false">Bash</button></div><div class="wan-model-picker"><span data-t>Model</span><button class="text" id="wanPickModel" aria-haspopup="menu" aria-expanded="false" disabled></button></div></div>
-<p class="usage-note" id="wanModelHelp"></p>
-<div class="wan-client-example"><div class="wan-example-toolbar"><span class="usage-note" data-t>WAN client example</span><button class="text" id="wanCopyExample" data-t disabled>Copy WAN example</button></div><pre><code id="wanClaudeExample"></code></pre></div>
-<p class="usage-note" data-t>The endpoint is available only while WAN is running. Its address may change if the tunnel expires or is removed.</p>
-</section>
-<section class="wan-keys-card">
-<div class="row-head"><span class="label" data-t>WAN keys</span><span class="grow"></span><button class="text" id="addWANKey" data-t disabled>Add WAN key</button></div>
-<p class="usage-note wan-assignment" data-t>Use separate WAN keys for different clients. Names are labels, not device binding.</p>
-<p class="usage-note warn" id="wanKeysProblem" role="alert" hidden></p>
-<div class="wan-key-head"><span data-t>Name</span><span data-t>WAN key state</span><span data-t>Masked WAN key</span><span data-t>WAN key actions</span></div>
-<section id="wanKeys"></section>
-<p class="usage-note" data-t>Disabling, rotating or removing a key takes effect on the next request. Streams already started may finish. Stop ends WAN access and its active requests.</p>
-</section>
+<div class="row" id="wanKeepAwakeRow"><div class="who">
+  <div class="wan-example-options"><span id="wanKeepAwakeLabel" data-t>Keep awake · shared with General</span><div class="wan-client-tabs" id="wanKeepAwake" role="radiogroup" aria-labelledby="wanKeepAwakeLabel" aria-describedby="wanKeepAwakeHelp wanKeepAwakeLimits"><button class="text" type="button" data-wan-awake="off" role="radio" aria-checked="true" data-t disabled>Off</button><button class="text" type="button" data-wan-awake="on" role="radio" aria-checked="false" data-t disabled>On</button><button class="text" type="button" data-wan-awake="display" role="radio" aria-checked="false" data-t disabled>Screen on too</button></div></div>
+  <p class="usage-note" id="wanKeepAwakeHelp" data-t>WAN already requests idle-sleep prevention while hosting. General Keep awake also covers agent tasks; Screen on too keeps the display on.</p>
+  <p class="usage-note" id="wanKeepAwakeLimits" data-t>Cannot prevent explicit sleep, hibernation or forced suspension. Never changes OS power settings.</p>
+  <p class="usage-note warn" id="wanKeepAwakeProblem" role="alert" hidden></p>
+</div></div>
 <div class="wan-info-footer"><details class="wan-details"><summary data-t>Connection details</summary><p class="usage-note" data-t>Start publishes a key-protected HTTPS endpoint through Microsoft devtunnel. Microsoft handles TLS traffic. Dev tunnels is a public preview, not a production SLA. WAN stays off after restarting magpie.</p></details><p class="usage-note" data-t>Provider sign-in supplies models. Dev Tunnels sign-in only establishes the WAN tunnel.</p></div>
+</details>
 `,
     mount() {
       cleanup?.();
-      page = $("#view-wan"); keysDrawn = "";
+      page = $("#view-wan"); keysDrawn = ""; lastAuth = "";
       $("#wanStart").onclick = () => action("start", {});
       $("#wanStop").onclick = () => action("stop", {});
       $("#wanInstall").onclick = () => action("runtime/install", {});
+      $("#wanRefreshStatus").onclick = refresh;
+      $("#wanSignInAgain").onclick = () => {
+        if (!canChange()) return;
+        $("#wanHostingDetails").open = true;
+        // The provider and storage choice stay explicit. Do not start OAuth
+        // merely because the user asked to see the sign-in controls.
+        const login = snapshot.auth.provider === "microsoft" ? $("#wanMicrosoftLogin") : $("#wanLogin");
+        login.focus({ preventScroll: true });
+      };
+      for (const [value] of awakeChoices) page.querySelector(`[data-wan-awake="${value}"]`).onclick = () => saveKeepAwake(value);
+      $("#wanKeepAwake").onkeydown = e => {
+        if (!awakeChoices.some(([value]) => value === e.target.dataset.wanAwake) || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) return;
+        e.preventDefault();
+        const index = awakeChoices.findIndex(([value]) => value === e.target.dataset.wanAwake);
+        const next = e.key === "Home" ? 0 : e.key === "End" ? 2 : (index + (e.key === "ArrowLeft" || e.key === "ArrowUp" ? 2 : 1)) % 3;
+        const button = page.querySelector(`[data-wan-awake="${awakeChoices[next][0]}"]`);
+        if (button.disabled) return;
+        button.focus({ preventScroll: true }); button.click();
+      };
       for (const id of ["wanMemory", "wanRemember"]) $("#" + id).onclick = () => {
         if ($("#" + id).disabled) return;
         remember = id === "wanRemember";

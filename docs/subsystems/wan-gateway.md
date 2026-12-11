@@ -230,33 +230,35 @@ has been verified as part of the offline checks.
 
 ## Keeping the hosting computer awake
 
-After explicit Start validates credentials/runtime and acquires the hosting
-lock, the generation takes a system-only idle-sleep inhibitor through
-[`awake.HoldSystem`](../../internal/awake/service.go). It holds this while
-starting, serving without client requests, reconnecting and cleaning up. Stop,
-startup failure, terminal failure, logout and gateway shutdown release it before
-the generation reports completion. Construction, owner attachment, sign-in and
-status/page reads never take a hold. Concurrent Starts share one generation and
-one hold; a later explicit Start acquires a fresh one.
+Each explicit hosting generation takes its own temporary idle-sleep inhibitor
+with [`awake.HoldSystem`](../../internal/awake/awake.go), including while
+starting and reconnecting. Ending that generation releases the hold. It does not request
+a lit display and is independent of General **Keep awake**.
 
-This service hold is separate from General's agent-task `KeepAwake` preference;
-it never enables or rewrites that preference or `KeepAwakeDisplay`. WAN never
-requests the display, simulates user input, invokes `powercfg`, requires
-elevation or changes permanent power settings. An independently enabled display
-hold can still keep the display on. An acquisition/startup error reported by the
-OS adapter is logged once for that Start and does not prevent WAN hosting; a
-new explicit Start tries again. The existing macOS/Linux adapters report helper
-startup, not an acknowledged OS assertion: a later helper refusal or exit is
-not detected or retried. Only the Windows native API has been smoke-tested for
-this service hold; native macOS/Linux behavior remains unverified.
+Hosting details expose that existing General setting, not a second preference. Off, On and Screen on too retain the same saved `KeepAwake` and
+`KeepAwakeDisplay` values; opening the page or starting WAN never enables them
+implicitly. Changes are shared with General and the gateway's agent tasks.
 
-Windows uses `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`
-on a dedicated OS thread, clearing it on that same thread when released. macOS
-uses `caffeinate -i`; Linux uses the existing `systemd-inhibit` adapter, whose
-idle inhibitor a desktop may also apply to the display. This is a request to
-prevent automatic idle sleep, not a guarantee against explicit sleep or
-hibernation, lid actions, administrator policy, or host/cloud VM suspension.
-It does not add automatic recovery after a terminal WAN failure.
+When enabled, the serving gateway feeds WAN's cached `starting`, `running` and
+`reconnecting` states into [`awakeState`](../../internal/gateway/awake.go).
+[`awake.Keep`](../../internal/awake/awake.go) therefore retains its temporary OS
+sleep inhibitor even when no remote request has arrived for longer than the
+agents' ten-minute grace. Leaving or hiding the WAN page has no effect. Stopping,
+failure or an unavailable owner removes WAN's contribution; agent requests,
+tool waits and their existing grace can still keep the computer awake. Ending
+the gateway's context releases its inhibitor. Settings and hosting changes are
+observed by the existing keep-awake worker (within its five-second active tick).
+WAN availability is not added to `Server.Busy`, whose counts still describe
+agent work that a restart would interrupt.
+
+On keeps the system awake but permits the display to turn off; Screen on too
+also requests the display. This is a request to prevent idle automatic sleep,
+not confirmation that the OS honored it. The OS may refuse a request (logged by
+`awake.Keep`), and explicit sleep/hibernation, lid closure, administrator policy
+or forced VM suspension can still interrupt WAN. In particular Windows'
+`SetThreadExecutionState` is not a guarantee against application-initiated
+hibernation. No `powercfg`, elevation, permanent sleep setting or hibernation
+configuration is changed or restored by WAN.
 
 ## Hosting lifecycle
 
@@ -380,9 +382,12 @@ automatically.
 
 ## Public surface and authentication
 
-Only shared inference routes are registered: model catalogs, Chat
-Completions, Responses over HTTP, Messages and token counting, Gemini,
-embeddings, rerank, images, audio and videos, with supported aliases. WAN
+WAN builds a separate mux from the ordinary gateway’s route registrations.
+An [exact method/path-pattern allowlist](../../internal/gateway/wan.go) selects
+model catalogs, Chat Completions, Responses over HTTP, Messages and token
+counting, Gemini, embeddings, rerank, decisions, images, audio and videos,
+with supported aliases. New ordinary registrations are private by default;
+WAN does not maintain a second table of inference handlers. WAN
 serves no GUI assets, `/api/*`, `/v1/magpie/*` diagnostics, `/mcp/*`, internal
 callbacks, System One, standalone search or general Codex backend subtree.
 A WAN key is not an administrator credential.
@@ -460,22 +465,22 @@ connectivity, native platform behavior or service authentication.
 
 ## Client setup page
 
-The WAN page puts service state and actionable failure first, then account and
-bandwidth cards, tunnel facts, client setup and independent WAN keys. A quota
-meter shows actual usage and reset time; unavailable and stale data are labeled.
-Account renewal, storage, next attempt and current access-token expiry remain
-visible, with local time zones. A missing runtime is a required-warning banner
-above connection controls, with an explicit installation button. The entire
-banner disappears once the runtime is available; installed status is not a
-permanent account-card row. Device authorization remains explicit. Provider sign-in supplies
-models; the separate GitHub or Microsoft login owns the tunnel. Stop/sign-out effects and
-public-relay details remain available without dominating the working view.
-[The approved v3 concept](../design/wan-gateway-v3-20261023.png) is a visual
-reference. [V3 acceptance](../design/wan-gateway-v3-acceptance.md) distinguishes
-offline fixtures, actual service probes and unverified real-account flows.
-The [visual follow-up](../design/wan-gateway-ux-polish-acceptance.md) records the
-aligned metadata, compact renewal health, visible outlined actions, light/dark
-button contrast and focus checks, and responsive prerequisite placement.
+The WAN page puts the current state and its next action first. A missing
+runtime is a prerequisite banner above hosting controls and disappears after
+installation. When ready, the owner starts hosting explicitly. A stopped
+host whose sign-in expired offers **Sign in again**, which opens the provider
+choices without beginning authorization. Signing in still never starts WAN.
+
+The connection path shows this computer, Dev Tunnels and remote clients,
+followed by the address and the separate WAN key reminder. A fresh running
+state permits copying the address; reconnecting keeps the address visible
+but disables copying. A failed status read hides the last address and offers
+a refresh. Client examples, key management and hosting details are disclosures.
+First-time sign-in opens hosting details, but polling does not reopen a section
+the user closed. Hosting details include account renewal and expiry, bandwidth,
+tunnel facts and the General awake preference. Missing or stale quota readings
+are not shown as fresh. Provider sign-in continues to supply the models; the
+separate GitHub or Microsoft sign-in owns the tunnel.
 
 Client tabs distinguish Claude Code's root Endpoint from an OpenAI-compatible
 `/v1` base. PowerShell/Bash examples quote values literally. An explicit model
@@ -545,8 +550,8 @@ generation. Startup after process exit never auto-publishes.
 
 The WAN page shows an amber reconnecting state, the actual attempt count, and
 a locally ticking next-retry countdown (or an in-flight label). It retains Stop
-and the existing endpoint, hides Start, and never increments attempts or starts
-a connection from its timer. At zero it waits for authoritative status rather
+and the existing endpoint, disables address and example copying, hides Start,
+and never increments attempts or starts a connection from its timer. At zero it waits for authoritative status rather
 than inventing another attempt. Hidden/unmounted pages cancel the countdown;
 returning reads fresh backend progress. Successful recovery and terminal states
 clear the progress display. The page displays persistent failure and a one-shot
