@@ -32,6 +32,9 @@ var held struct {
 	fgen uint64
 	// roots is the providers' and the settings' files as last looked at
 	roots [2]rootStamp
+	// rootsGen rejects in-flight builds from before a root changed. It
+	// isn't part of Stamp: a stamp already carries those file stamps.
+	rootsGen uint64
 	// stamp is StampNow's files as a request holding the catalog last
 	// looked at them, at stampAt (stampNowFiles)
 	stamp   [3]rootStamp
@@ -68,7 +71,7 @@ func heldFreshLocked(look bool) {
 		if st := stampOf(path); st != held.roots[i] {
 			held.roots[i] = st
 			held.built = nil
-			held.gen++ // a build started before the external write cannot be published
+			held.rootsGen++
 			filememo.Look(path)
 		}
 	}
@@ -279,7 +282,7 @@ func heldOf[T any](key string, build func() T) T {
 	}
 	c := &heldCall{building: newInFlight()}
 	heldFlight[key] = c
-	gen, fgen, env := held.gen, filememo.Gen(), held.env
+	gen, rootsGen, fgen, env := held.gen, held.rootsGen, filememo.Gen(), held.env
 	held.Unlock()
 	// the build ends for its waiters however it ends: one that panics
 	// leaves them to build on their own (fresh is false)
@@ -295,7 +298,7 @@ func heldOf[T any](key string, build func() T) T {
 	held.Lock()
 	// a filememo-only write (settings.Save) meanwhile is a write too: kept,
 	// what was read before it would be given for a second after it
-	c.v, c.fresh = v, held.gen == gen && filememo.Gen() == fgen && held.env == env
+	c.v, c.fresh = v, held.gen == gen && held.rootsGen == rootsGen && filememo.Gen() == fgen && held.env == env
 	if held.holds > 0 && c.fresh {
 		if held.built == nil {
 			held.built = map[string]heldValue{}
@@ -530,7 +533,7 @@ func heldFrom[T any](key string, entries []Entry, build func([]Entry) T) T {
 			return f.v
 		}
 	}
-	gen := held.gen
+	gen, rootsGen := held.gen, held.rootsGen
 	held.Unlock()
 	f := keptFit(key, func(v any) bool {
 		f, ok := v.(fromEntries[T])
@@ -538,7 +541,7 @@ func heldFrom[T any](key string, entries []Entry, build func([]Entry) T) T {
 	}, func() fromEntries[T] { return fromEntries[T]{at, len(entries), build(entries)} })
 	v := f.v
 	held.Lock()
-	if held.holds > 0 && held.gen == gen {
+	if held.holds > 0 && held.gen == gen && held.rootsGen == rootsGen {
 		if held.built == nil {
 			held.built = map[string]heldValue{}
 		}

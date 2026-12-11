@@ -5,7 +5,29 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/testenv"
 )
+
+// A request noticing a file already observed by StampNow must not make a
+// model list built from that stamp stale without a further change.
+func TestHoldKeepsAnObservedStamp(t *testing.T) {
+	isolate(t)
+	home := t.TempDir()
+	testenv.SetHome(t, home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	if err := Save(Provider{ID: "relay", Name: "Relay", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m1"}}); err != nil {
+		t.Fatal(err)
+	}
+	first := StampNow()
+	defer Hold()()
+	if StampNow() != first {
+		t.Fatal("entering a hold invalidated a stamp that already saw the saved provider")
+	}
+}
 
 // TestStampLooksOnceARequest: a request holding the catalog looks at
 // StampNow's files once, not once for each provider it lists, and the
