@@ -41,7 +41,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          # Child processes inherit BelowNormal on some hosted runners.
+          # The Windows EcoQoS tests require a normal baseline.
+          [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'Normal'
           go test -tags nogui -timeout 15m ./internal/access ./internal/wan ./internal/steady ./internal/proc ./internal/backup
+          go test -tags nogui ./internal/update -run TestWANRejectsUpstreamUpdate -count=1
           go test -tags nogui -timeout 15m ./internal/gateway ./internal/gui -run 'WAN|ProviderRevocation|CoreScriptBudget|EveryRoute' -count=1
 
       - name: Build magpie.exe
@@ -49,13 +53,20 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $shortSha = $env:GITHUB_SHA.Substring(0, 12)
-          $version = "v0.1.4300-fork.$env:GITHUB_RUN_NUMBER.$shortSha"
+          $winVersion = "1.0.$env:GITHUB_RUN_NUMBER"
+          $version = "v$winVersion-wan.$shortSha"
           New-Item -ItemType Directory -Force dist | Out-Null
           go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
+          go run ./build/datapack
+          go run ./build/chatpack internal/gateway/chatpage/chat-demo-v0.1.1.zip internal/gateway/chatpage/chat-demo.packed.zip
           go run ./build/conpty
-          go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64 --out rsrc --file-version 0.1.4300 --product-version 0.1.4300
+          go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64 --out rsrc --file-version $winVersion --product-version $winVersion
           go build -trimpath -buildvcs=false -ldflags='-s -w' -o internal/update/launcher-amd64.com ./internal/update/launcher
-          go build -tags production,comlauncher,packedassets,conptypair -trimpath -ldflags="-s -w -X main.version=$version -H windowsgui" -o dist/magpie.exe .
+          go build -tags production,comlauncher,packedassets,conptypair,grpcnotrace -trimpath -ldflags="-s -w -X main.version=$version -H windowsgui" -o dist/magpie.exe .
+          $info = (Get-Item -LiteralPath dist/magpie.exe).VersionInfo
+          if ("$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)" -ne $winVersion) {
+            throw "Unexpected Windows version $($info.FileVersion)"
+          }
           $checksum = (Get-FileHash -LiteralPath dist/magpie.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$checksum  magpie.exe" | Set-Content -LiteralPath dist/SHA256SUMS.txt -Encoding utf8NoBOM
 
@@ -86,9 +97,9 @@ jobs:
         run: |
           set -euo pipefail
           tag="windows-main-${GITHUB_SHA:0:12}"
-          printf 'Windows x64 build of main at %s.\n\nIncludes WAN gateway on upstream main. Unsigned fork build.\n' "$GITHUB_SHA" > notes.md
+          printf 'Windows x64 build of main at %s.\n\nIncludes WAN Gateway. Automatic replacement by upstream releases is disabled. Download future Windows builds from this fork. Unsigned Windows x64 executable.\n' "$GITHUB_SHA" > notes.md
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" dist/magpie.exe dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$tag" dist/magpie.exe dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Windows main ${GITHUB_SHA:0:12}" --notes-file notes.md --prerelease --latest=false
+            gh release create "$tag" dist/magpie.exe dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Magpie WAN v1.0.${GITHUB_RUN_NUMBER} for Windows x64" --notes-file notes.md --prerelease --latest=false
           fi

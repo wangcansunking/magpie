@@ -32,6 +32,21 @@ func pushOf(rel *Release, name string) PushMeta {
 	return PushMeta{Version: rel.Version, Asset: name, Sums: rel.Signed.Sums, Sig: rel.Signed.Sig}
 }
 
+func TestWANRejectsUpstreamUpdate(t *testing.T) {
+	const name = "magpie-windows-amd64.exe"
+	const own = "v1.0.12-wan.abc123456789"
+	if !Newer(own, "0.1.7573") {
+		t.Fatal("WAN build must supersede the installed 0.1.x release")
+	}
+	rel := signedRelease(t, "2.0.0", map[string]string{name: "upstream"})
+	if _, err := PushedRelease(pushOf(rel, name), "v1.0.12", name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PushedRelease(pushOf(rel, name), own, name); err == nil {
+		t.Fatal("WAN build accepted a newer signed upstream release")
+	}
+}
+
 // A signed release newer than the one running, its file the one this
 // magpie installs from, is taken; the file's bytes are checked as they
 // come, and putting it in reads the pushed copy, never the network.

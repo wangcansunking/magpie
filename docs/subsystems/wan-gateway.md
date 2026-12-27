@@ -5,6 +5,16 @@ Tunnels. It is opt-in: opening the page, signing in, creating a key, starting
 magpie or restoring a backup does not publish anything. The ordinary gateway
 and administrative page keep their existing addresses and authentication rules.
 
+## Windows builds of the fork
+
+[The Windows workflow](../../.github/workflows/windows-fork.yml) stamps both
+the executable and the application with 1.0 and the workflow run number.
+The application version also carries a `-wan.<commit>` suffix. The
+[updater](../../internal/update/update.go) treats these builds like local
+builds for upstream updates, even when the feed offers a higher version.
+Install newer WAN builds manually from the fork's GitHub Releases.
+Restarting keeps the WAN settings but leaves the tunnel stopped.
+
 ## Responsibilities and sources of truth
 
 - [`access.go`](../../internal/access/access.go) stores WAN keys alongside

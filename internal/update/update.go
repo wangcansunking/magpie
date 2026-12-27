@@ -220,10 +220,12 @@ func latestFrom(ctx context.Context, feed, lang string) (*Release, error) {
 
 // Released reports whether v is a release version rather than a build from
 // source ("dev", "0bcb2cc-dirty", git describe's "v0.1.0-3-g0bcb2cc");
-// only releases update themselves.
+// only releases update themselves. Windows WAN builds use the same
+// manual-update path as local builds. The upstream feed and signed
+// pushes both carry executables without the fork's WAN gateway.
 func Released(v string) bool {
 	s := parse(v)
-	return s != nil && !describe.MatchString(s.pre) && !strings.Contains(s.pre, "dirty")
+	return s != nil && !strings.HasPrefix(s.pre, "wan.") && !describe.MatchString(s.pre) && !strings.Contains(s.pre, "dirty")
 }
 
 // describe matches what git describe adds after a tag: commits since, hash.

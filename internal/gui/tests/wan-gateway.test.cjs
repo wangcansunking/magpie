@@ -569,7 +569,7 @@ for (const engine of engines) test(`${engine}: a held WAN model response cannot 
     window.modelHeld = false; window.modelParsed = false;
     window.fetch = async function (...args) {
       const response = await fetch0.apply(this, args);
-      if (String(args[0]) !== "/api/providers" || modelHeld) return response;
+      if (new URL(args[0], document.baseURI).pathname !== "/api/providers" || modelHeld) return response;
       const body = await response.text(); modelHeld = true;
       await new Promise(resolve => { window.releaseModel = resolve; });
       const held = new Response(body, { status: response.status, headers: response.headers });
@@ -688,7 +688,7 @@ for (const engine of engines) test(`${engine}: held WAN auth start keeps polling
     window.authHeld = false;
     window.fetch = async (...args) => {
       const response = await fetch0(...args);
-      if (String(args[0]) === "/api/wan/auth/start") {
+      if (new URL(args[0], document.baseURI).pathname === "/api/wan/auth/start") {
         const body = await response.text();
         authHeld = true;
         await new Promise((resolve) => { window.releaseAuth = resolve; });
@@ -727,7 +727,7 @@ for (const engine of engines) test(`${engine}: hidden WAN authorization continue
     window.authHeld = false;
     window.fetch = async (...args) => {
       const response = await fetch0(...args);
-      if (String(args[0]) === "/api/wan/auth/start") {
+      if (new URL(args[0], document.baseURI).pathname === "/api/wan/auth/start") {
         const body = await response.text(); authHeld = true;
         await new Promise((resolve) => { window.releaseAuth = resolve; });
         return new Response(body, { status: response.status, headers: response.headers });
@@ -762,7 +762,7 @@ for (const engine of engines) test(`${engine}: persisted page restoration resume
     const fetch0 = window.fetch;
     window.restoreReads = 0;
     window.fetch = function (...args) {
-      if (String(args[0]) === "/api/wan") restoreReads++;
+      if (new URL(args[0], document.baseURI).pathname === "/api/wan") restoreReads++;
       return fetch0.apply(this, args);
     };
   });
@@ -840,7 +840,7 @@ for (const engine of engines) test(`${engine}: a pre-hide WAN action cannot repl
     window.actionHeld = false;
     window.fetch = async (...args) => {
       const response = await fetch0(...args);
-      if (String(args[0]) === "/api/wan/start") {
+      if (new URL(args[0], document.baseURI).pathname === "/api/wan/start") {
         const body = await response.text();
         window.actionHeld = true;
         await new Promise((r) => { window.releaseAction = r; });
@@ -948,7 +948,7 @@ for (const engine of engines) test(`${engine}: WAN polling is canceled off-page 
     window.holdWAN = false; window.heldWAN = false;
     window.fetch = async (...args) => {
       const response = await fetch(...args);
-      if (holdWAN && String(args[0]) === "/api/wan") {
+      if (holdWAN && new URL(args[0], document.baseURI).pathname === "/api/wan") {
         const body = await response.text();
         holdWAN = false; heldWAN = true;
         await new Promise((resolve) => { window.releaseWAN = resolve; });

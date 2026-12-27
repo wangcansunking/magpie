@@ -17,6 +17,31 @@ import (
 	"github.com/yetone/magpie/internal/update"
 )
 
+func TestWANClockSkipsUpstreamDownload(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	old := Version
+	Version = "v1.0.12-wan.abc123456789"
+	t.Cleanup(func() { Version = old })
+	var downloads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/asset" {
+			downloads.Add(1)
+			return
+		}
+		json.NewEncoder(w).Encode(update.Release{Version: "2.0.0", Assets: map[string]update.Asset{
+			update.BinaryAsset(): {URL: "http://" + r.Host + "/asset", Size: 1, SHA256: strings.Repeat("a", 64)},
+		}})
+	}))
+	defer srv.Close()
+	t.Setenv("MAGPIE_UPDATE_FEED", srv.URL)
+	u := &updater{exe: filepath.Join(t.TempDir(), "magpie.exe")}
+	u.checkByClock()
+	if u.state != "source" || u.latest == nil || u.latest.Version != "2.0.0" || downloads.Load() != 0 {
+		t.Fatalf("WAN clock check: state %q, error %q, %d downloads", u.state, u.err, downloads.Load())
+	}
+}
+
 // #2296 (meifu2027): on a metered network or a proxy billed by traffic,
 // a newer version found was downloaded at once, by the clock and by
 // Settings' Check alike. With Settings' NoAutoDownload, a check only says
