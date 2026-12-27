@@ -42,6 +42,12 @@ var notesFeed = Site + "/api/notes"
 // ReleasePage is version's page on GitHub, where its notes are when the
 // site can't give them (#661).
 func ReleasePage(version string) string {
+	if WANReleases() {
+		if m := wanVersion.FindStringSubmatch(version); m != nil {
+			return wanPage(m[1], m[2])
+		}
+		return githubWeb + "/" + wanRepo + "/releases/latest"
+	}
 	return "https://github.com/yetone/magpie-releases/releases/tag/v" + strings.TrimPrefix(strings.TrimSpace(version), "v")
 }
 
@@ -89,6 +95,9 @@ func NotesBack(ctx context.Context, upto string, n int, lang string) ([]Note, er
 // GitHub's (githubNotes) when the site's fails on Automatic; on Settings'
 // GitHub only, GitHub's, and the site isn't asked.
 func askNotes(ctx context.Context, q url.Values, lang string) ([]Note, error) {
+	if WANReleases() {
+		return githubNotes(ctx, q, lang)
+	}
 	if os.Getenv("MAGPIE_NOTES_FEED") == "" && Source() == settings.UpdateSourceGitHub {
 		return githubNotes(ctx, q, lang)
 	}
@@ -151,7 +160,7 @@ func siteNotes(ctx context.Context, q url.Values, lang string) ([]Note, error) {
 // to the release's own notes. A var for tests.
 var notesPages = 6
 
-// githubNotes is askNotes' list for q from yetone/magpie-releases' release
+// githubNotes is askNotes' list for q from the selected repository's release
 // list on GitHub's API, newest first: the releases up to q's upto, after
 // its after, at most its limit. A page that fails after the first ends
 // the list with what was read.
@@ -162,8 +171,12 @@ func githubNotes(ctx context.Context, q url.Values, lang string) ([]Note, error)
 		limit = 1 // upto's alone (Between)
 	}
 	out := []Note{}
+	repo := releaseRepo
+	if WANReleases() {
+		repo = wanRepo
+	}
 	for page := 1; page <= notesPages; page++ {
-		req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/repos/%s/releases?per_page=100&page=%d", githubAPI, releaseRepo, page), nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/repos/%s/releases?per_page=100&page=%d", githubAPI, repo, page), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -178,6 +191,13 @@ func githubNotes(ctx context.Context, q url.Values, lang string) ([]Note, error)
 		done := len(list) < 100
 		for _, r := range list {
 			v := strings.TrimPrefix(strings.TrimSpace(r.Tag), "v")
+			if WANReleases() {
+				v = r.wanBuild()
+				if v == "" {
+					continue
+				}
+				r.Page = ReleasePage(v)
+			}
 			if r.Draft || parse(v) == nil || (upto != "" && Newer(v, upto)) {
 				continue
 			}
@@ -200,10 +220,11 @@ func githubNotes(ctx context.Context, q url.Values, lang string) ([]Note, error)
 
 // ghRelease is a release in GitHub's API list.
 type ghRelease struct {
-	Tag   string `json:"tag_name"`
-	Body  string `json:"body"`
-	Page  string `json:"html_url"`
-	Draft bool   `json:"draft"`
+	Prerelease bool   `json:"prerelease"`
+	Tag        string `json:"tag_name"`
+	Body       string `json:"body"`
+	Page       string `json:"html_url"`
+	Draft      bool   `json:"draft"`
 }
 
 // releasePage is one page of GitHub's release list.
@@ -288,6 +309,9 @@ func MostNotes() int {
 // "The Daily channel"); a release is urgent when a line of its notes
 // starts with "**Urgent release:**".
 func Channel() string {
+	if WANReleases() {
+		return ""
+	}
 	switch c := settings.Shared().UpdateChannel; c {
 	case settings.UpdateStable, settings.UpdateDaily:
 		return c

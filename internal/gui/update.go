@@ -687,7 +687,7 @@ func (u *updater) run() {
 		lang = notesLang(trayLang(s.Lang, systemLang))
 	}
 	channel := s.UpdateChannel
-	if channel != settings.UpdateStable && channel != settings.UpdateDaily {
+	if update.WANReleases() || (channel != settings.UpdateStable && channel != settings.UpdateDaily) {
 		channel = ""
 	}
 	rel, err := update.LatestIn(cctx, lang)
@@ -706,6 +706,11 @@ func (u *updater) run() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.newest = newest
+	// A maintainer may withdraw a release. Do not retain a different
+	// download when GitHub changes Latest or the check cannot verify it.
+	if update.WANReleases() && (err != nil || u.latest != nil && u.latest.Version != rel.Version) {
+		u.staged, u.latest = "", nil
+	}
 	if err == nil && u.latest != nil && update.Newer(u.latest.Version, rel.Version) {
 		if channel != u.channel {
 			// an older version than the one found before, on another
@@ -807,7 +812,7 @@ func (u *updater) run() {
 		return
 	}
 	u.latest, u.notesIn, u.channel = rel, lang, channel
-	if update.Released(Version) && update.Newer(rel.Version, Version) {
+	if update.CanSelfUpdate(Version) && update.Newer(rel.Version, Version) {
 		u.behind = update.NoteBehind(Version, rel.Version, update.UrgentIn(rel.Notes))
 		if u.behind.Urgent == "" {
 			// an urgent release between this one and the latest: its
@@ -816,7 +821,7 @@ func (u *updater) run() {
 		}
 	}
 	switch {
-	case !update.Released(Version):
+	case !update.CanSelfUpdate(Version):
 		u.state = "source"
 		return
 	case !update.Newer(rel.Version, Version):
@@ -915,6 +920,12 @@ func (u *updater) install(ask bool) bool {
 			err = update.InstallAsAdmin(u.staged, u.bundle)
 		}
 	} else {
+		if err = update.CheckWANInstall(u.latest, u.staged); err != nil {
+			u.err = err.Error()
+			u.state, u.staged = "error", ""
+			log.Println("update:", err)
+			return false
+		}
 		u.aside, err = update.InstallBinaryAside(u.staged, u.exe)
 		if ask && update.NeedsAdmin(err) && update.CanElevate() {
 			err = update.InstallBinaryAsAdmin(u.staged, u.exe)

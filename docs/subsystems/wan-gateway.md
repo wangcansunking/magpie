@@ -9,11 +9,20 @@ and administrative page keep their existing addresses and authentication rules.
 
 [The Windows workflow](../../.github/workflows/windows-fork.yml) stamps both
 the executable and the application with 1.0 and the workflow run number.
-The application version also carries a `-wan.<commit>` suffix. The
-[updater](../../internal/update/update.go) treats these builds like local
-builds for upstream updates, even when the feed offers a higher version.
-Install newer WAN builds manually from the fork's GitHub Releases.
-Restarting keeps the WAN settings but leaves the tunnel stopped.
+The application version also carries a `-wan.<commit>` suffix. Starting
+with 1.0.5, the [Windows updater](../../internal/update/wan_release.go)
+follows only [Latest](https://github.com/wangcansunking/magpie/releases/latest).
+The workflow publishes a prerelease under `windows-v1.0.<run>-<commit>`.
+Promote the tested build to a full release and mark it Latest to distribute it.
+The last manual release (1.0.4) needs a one-time upgrade.
+
+The published wan-update.json binds the version to the Windows executable
+size and SHA-256. Magpie verifies its Sigstore bundle against the fork's
+windows-fork.yml on main, then verifies the download and uses the existing
+Windows staging, trial launch and replacement path. A failed check has no
+upstream fallback. Peer pushes, feed overrides and channel picks cannot
+nominate other builds. The user's check, download and restart preferences
+still apply. Restarting leaves WAN stopped.
 
 ## Responsibilities and sources of truth
 

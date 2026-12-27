@@ -79,6 +79,9 @@ func notProxy(proxy string) string {
 // mirrorOf is the mirror downloads under ctx go through: WithMirror's,
 // else Settings', "" for none.
 func mirrorOf(ctx context.Context) string {
+	if WANReleases() {
+		return ""
+	}
 	m, _ := ctx.Value(mirrorKey{}).(string)
 	if m == "" {
 		m = strings.TrimSpace(settings.Shared().UpdateMirror)

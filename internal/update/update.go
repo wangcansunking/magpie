@@ -49,6 +49,9 @@ const Site = "https://usemagpie.ai"
 // Feed is where the newest release is described. MAGPIE_UPDATE_FEED points
 // it elsewhere, for testing an update against a local server.
 func Feed() string {
+	if WANReleases() {
+		return githubAPI + "/repos/" + wanRepo + "/releases/latest"
+	}
 	if f := os.Getenv("MAGPIE_UPDATE_FEED"); f != "" {
 		return f
 	}
@@ -165,6 +168,9 @@ func LatestStable(ctx context.Context) (*Release, error) {
 // latestAt is channel's release ("" every version) from feed, which asks
 // for it, or from GitHub as Settings' update source says (fallback.go).
 func latestAt(ctx context.Context, feed, lang, channel string) (*Release, error) {
+	if WANReleases() {
+		return latestWAN(ctx, lang)
+	}
 	if githubOnly() {
 		return githubLatest(ctx, lang, channel)
 	}
@@ -220,9 +226,8 @@ func latestFrom(ctx context.Context, feed, lang string) (*Release, error) {
 
 // Released reports whether v is a release version rather than a build from
 // source ("dev", "0bcb2cc-dirty", git describe's "v0.1.0-3-g0bcb2cc");
-// only releases update themselves. Windows WAN builds use the same
-// manual-update path as local builds. The upstream feed and signed
-// pushes both carry executables without the fork's WAN gateway.
+// WAN builds have a separate self-update policy (CanSelfUpdate). They
+// never participate in upstream releases or remote update pushes.
 func Released(v string) bool {
 	s := parse(v)
 	return s != nil && !strings.HasPrefix(s.pre, "wan.") && !describe.MatchString(s.pre) && !strings.Contains(s.pre, "dirty")
@@ -242,6 +247,10 @@ func Newer(a, b string) bool {
 		if x.n[i] != y.n[i] {
 			return x.n[i] > y.n[i]
 		}
+	}
+	// Commit hashes do not order builds of the same Windows version.
+	if strings.HasPrefix(x.pre, "wan.") && strings.HasPrefix(y.pre, "wan.") {
+		return false
 	}
 	return comparePre(x.pre, y.pre) > 0
 }
@@ -344,6 +353,9 @@ func arch() string {
 // AppAsset and BinaryAsset name the files this machine would install.
 func AppAsset() string { return "magpie-darwin-" + arch() + ".zip" }
 func BinaryAsset() string {
+	if WANReleases() {
+		return "magpie.exe"
+	}
 	name := "magpie-cli-" + goos + "-" + arch()
 	if GUI && goos != "darwin" {
 		name = "magpie-" + goos + "-" + arch()
@@ -779,6 +791,10 @@ func ReplaceBinary(ctx context.Context, rel *Release) error {
 	if err != nil {
 		return err
 	}
+	if err = CheckWANInstall(rel, staged); err != nil {
+		dropStage(staged)
+		return err
+	}
 	err = InstallBinary(staged, exe)
 	if NeedsAdmin(err) && CanElevate() {
 		err = InstallBinaryAsAdmin(staged, exe)
@@ -812,7 +828,7 @@ func stageBinaryFrom(ctx context.Context, rel *Release, name string, a Asset, ex
 	if err != nil {
 		return "", err
 	}
-	if !patchedBinary(ctx, rel, name, exe, tmp) {
+	if WANReleases() || !patchedBinary(ctx, rel, name, exe, tmp) {
 		if err := download(ctx, a, tmp); err != nil {
 			dropStage(tmp)
 			return "", err
@@ -1455,7 +1471,7 @@ func download(ctx context.Context, a Asset, path string) error {
 	}
 	// another magpie this one uses, when it has the file (upstream.go):
 	// its bytes are checked against the same signed checksum
-	if fromUpstream(ctx, a, path) {
+	if !WANReleases() && fromUpstream(ctx, a, path) {
 		return nil
 	}
 	var err error
@@ -1692,7 +1708,11 @@ func fetch(ctx context.Context, a Asset, path string) error {
 			// carries Accept and Range to where it is
 			req.Header.Set("Accept", "application/octet-stream")
 		}
-		res, err = source.Do(fileClient(), req)
+		if WANReleases() {
+			res, err = fileClient().Do(req)
+		} else {
+			res, err = source.Do(fileClient(), req)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return fail(err)

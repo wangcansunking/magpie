@@ -105,8 +105,10 @@ var attestSite = Site
 // (site/files.js BUNDLES).
 const siteBundles = "attestations.jsonl"
 
-// attestID is the identity a bundle must show; a var for tests.
-var attestID = struct{ SAN, Issuer, Repo string }{
+type workflowIdentity struct{ SAN, Issuer, Repo string }
+
+// attestID is the upstream workflow identity. Tests substitute their own.
+var attestID = workflowIdentity{
 	SAN:    `^https://github\.com/` + regexp.QuoteMeta(attestRepo) + `/\.github/workflows/release\.yml@refs/(heads/main|tags/v[0-9A-Za-z.+-]+)$`,
 	Issuer: "https://token.actions.githubusercontent.com",
 	Repo:   "https://github.com/" + attestRepo,
@@ -293,6 +295,10 @@ func fetchAttestations(ctx context.Context, digest string) ([]json.RawMessage, e
 // verifyBundle checks one Sigstore bundle against the embedded trusted root
 // and the identity above, for an artifact of digest sum.
 func verifyBundle(raw []byte, sum []byte) error {
+	return verifyWorkflow(raw, sum, attestID)
+}
+
+func verifyWorkflow(raw []byte, sum []byte, workflow workflowIdentity) error {
 	tr, err := root.NewTrustedRootFromJSON(attestRootJSON)
 	if err != nil {
 		return fmt.Errorf("the embedded Sigstore root: %w", err)
@@ -308,15 +314,15 @@ func verifyBundle(raw []byte, sum []byte) error {
 	if err != nil {
 		return err
 	}
-	san, err := verify.NewSANMatcher("", attestID.SAN)
+	san, err := verify.NewSANMatcher("", workflow.SAN)
 	if err != nil {
 		return err
 	}
-	iss, err := verify.NewIssuerMatcher(attestID.Issuer, "")
+	iss, err := verify.NewIssuerMatcher(workflow.Issuer, "")
 	if err != nil {
 		return err
 	}
-	id, err := verify.NewCertificateIdentity(san, iss, certificate.Extensions{SourceRepositoryURI: attestID.Repo})
+	id, err := verify.NewCertificateIdentity(san, iss, certificate.Extensions{SourceRepositoryURI: workflow.Repo})
 	if err != nil {
 		return err
 	}

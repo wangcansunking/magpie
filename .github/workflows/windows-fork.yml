@@ -45,7 +45,7 @@ jobs:
           # The Windows EcoQoS tests require a normal baseline.
           [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'Normal'
           go test -tags nogui -timeout 15m ./internal/access ./internal/wan ./internal/steady ./internal/proc ./internal/backup
-          go test -tags nogui ./internal/update -run TestWANRejectsUpstreamUpdate -count=1
+          go test -tags nogui ./internal/update -run 'TestWAN|TestAttestationOfARealBundleHolds' -count=1
           go test -tags nogui -timeout 15m ./internal/gateway ./internal/gui -run 'WAN|ProviderRevocation|CoreScriptBudget|EveryRoute' -count=1
 
       - name: Build magpie.exe
@@ -70,12 +70,16 @@ jobs:
           $checksum = (Get-FileHash -LiteralPath dist/magpie.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$checksum  magpie.exe" | Set-Content -LiteralPath dist/SHA256SUMS.txt -Encoding utf8NoBOM
 
+          @{version = $version.Substring(1); sha256 = $checksum; size = (Get-Item -LiteralPath dist/magpie.exe).Length} |
+            ConvertTo-Json -Compress | Set-Content -LiteralPath dist/wan-update.json -Encoding utf8NoBOM
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe
           path: |
             dist/magpie.exe
             dist/SHA256SUMS.txt
+            dist/wan-update.json
           if-no-files-found: error
           retention-days: 14
 
@@ -85,21 +89,29 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: windows-exe
           path: dist
+      - name: Attest the Windows version and executable digest
+        id: attest
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/wan-update.json
       - name: Publish fork Windows release
         env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          tag="windows-main-${GITHUB_SHA:0:12}"
-          printf 'Windows x64 build of main at %s.\n\nIncludes WAN Gateway. Automatic replacement by upstream releases is disabled. Download future Windows builds from this fork. Unsigned Windows x64 executable.\n' "$GITHUB_SHA" > notes.md
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/magpie.exe dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$tag" dist/magpie.exe dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Magpie WAN v1.0.${GITHUB_RUN_NUMBER} for Windows x64" --notes-file notes.md --prerelease --latest=false
-          fi
+          tag="windows-v1.0.$GITHUB_RUN_NUMBER-${GITHUB_SHA:0:12}"
+          cp "$BUNDLE" dist/wan-update.sigstore.json
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          printf 'Windows x64 build of main at %s.\n\nIncludes WAN Gateway. Updates follow only the Latest release of this fork. The executable has no Authenticode signature. The update manifest carries GitHub build provenance.\n' "$GITHUB_SHA" > notes.md
+          gh release create "$tag" dist/magpie.exe dist/SHA256SUMS.txt dist/wan-update.json dist/wan-update.sigstore.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Magpie WAN v1.0.$GITHUB_RUN_NUMBER for Windows x64" \
+            --notes-file notes.md --prerelease --latest=false

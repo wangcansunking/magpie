@@ -222,6 +222,13 @@ func updateCmd(args []string) error {
 	if len(args) > 1 && args[1] == "auto" {
 		return updateAutoCmd(args[2:])
 	}
+	if update.WANReleases() && len(args) > 1 && (args[1] == "mirror" || args[1] == "channel") {
+		if len(args) > 2 {
+			return fmt.Errorf("Windows WAN builds only follow wangcansunking/magpie Latest")
+		}
+		fmt.Println("GitHub wangcansunking/magpie (Latest)")
+		return nil
+	}
 	if len(args) > 1 && args[1] == "mirror" {
 		return updateMirrorCmd(args[2:])
 	}
@@ -242,7 +249,7 @@ func updateCmd(args []string) error {
 		return err
 	}
 	if !update.Newer(rel.Version, version) {
-		if update.Released(version) {
+		if update.CanSelfUpdate(version) {
 			if ch := update.Channel(); ch != "" && update.Newer(version, rel.Version) {
 				// newer than the channel's: nothing is installed until the
 				// channel passes it (realfxw on X), which "up to date" hid
@@ -261,7 +268,7 @@ func updateCmd(args []string) error {
 	if len(args) > 1 && args[1] == "check" {
 		return nil
 	}
-	if !update.Released(version) {
+	if !update.CanSelfUpdate(version) {
 		return fmt.Errorf("this magpie was built from source; update it the way you built it, or get the release from %s", update.Site)
 	}
 	// a package manager's copy (Homebrew's, pacman's magpie-bin from the

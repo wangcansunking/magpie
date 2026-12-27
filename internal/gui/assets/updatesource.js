@@ -6,6 +6,12 @@
 window.updateSourcePick = function updateSourcePick(s, keep) {
   const names = { "": "Automatic", site: "usemagpie.ai only", github: "GitHub only" };
   const b = $("#updateSourcePick");
+  if (s.version?.includes("-wan.")) {
+    b.textContent = "wangcansunking/magpie · Latest";
+    b.disabled = true;
+    b.closest(".prefs")?.querySelector(".update-channel-row")?.remove();
+    return;
+  }
   const chosen = s.updateSource in names ? s.updateSource : "";
   b.dataset.value = chosen;
   b.setAttribute("aria-label", t("Update source"));
@@ -28,6 +34,7 @@ window.setUpdateMirror = function (mirror) {
 // Use a mirror… and Change open the field from mirroredit.js
 const editMirror = (r, s, v) => import("./mirroredit.js").then(() => { mirrorEditing = true; mirrorDraft = v; renderUpdateMirror(r, s); }, statusErr);
 window.renderUpdateMirror = function (r, s) {
+  if (s.version?.includes("-wan.")) { r.remove(); return; }
   r.classList.add("update-mirror-row");
   const who = r.querySelector(".who"), val = r.querySelector(".val");
   // the value is centred and moves as the field opens: the click hold
