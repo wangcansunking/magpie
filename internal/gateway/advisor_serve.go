@@ -73,7 +73,7 @@ func withAdviseFor(ctx context.Context, h http.Header) context.Context {
 // id. Any other request has none here: what it says is in its headers.
 func advisedFor(r *http.Request) (session, native string) {
 	switch r.UserAgent() {
-	case AdvisorAgent, SearchAgent, ReviewAgent:
+	case AdvisorAgent, SearchAgent, ReviewAgent, ActionCheckAgent:
 	default:
 		return "", ""
 	}
@@ -287,15 +287,18 @@ func adviceFor(q *Request, said []Part, maxTokens int) *Request {
 func consultFor(q *Request, said []Part, ask string, maxTokens int) *Request {
 	c := *q
 	c.Advisor, c.WebSearch, c.Stream, c.Format = "", false, false, nil
-	c.Thinking, c.ThinkOff, c.Effort = false, false, ""
+	c.Thinking, c.ThinkOff, c.Effort, c.OutputEffort = false, false, "", ""
 	c.Metadata = nil
+	// the advisor's model is asked with magpie's words in the system and
+	// none of the client's deferred tools: built as any request is
+	c.asSent = false
 	c.MaxTokens = maxTokens
 	c.ToolChoice = "none"
 	c.Tools = slices.DeleteFunc(slices.Clone(q.Tools), func(t Tool) bool { return t.Name == advisorTool })
 	c.System, _ = advisorCut(q.System)
 	var msgs []Message
 	keep := func(m Message) Message {
-		m.Parts = slices.DeleteFunc(slices.Clone(m.Parts), func(p Part) bool { return p.Kind == Thinking })
+		m.Parts = slices.DeleteFunc(slices.Clone(m.Parts), func(p Part) bool { return p.Kind == Thinking || p.Kind == ServerBlock })
 		for i, p := range m.Parts {
 			if p.Kind == Text {
 				m.Parts[i].Text, _ = advisorCut(p.Text)
@@ -405,7 +408,7 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 		what := fmt.Sprintf("%d %s", w.Code, msg)
 		switch {
 		case ctx.Err() != nil:
-			what = ctx.Err().Error() + ", the ask cut short (" + what + ")"
+			what = context.Cause(ctx).Error() + ", the ask cut short (" + what + ")"
 		case err != nil:
 			what = "its reply didn't parse (" + what + ")"
 		}
@@ -442,7 +445,8 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 
 // adviceRound answers the model's nth advisor call, c, made after said:
 // the result the model is given, and the event the client is told of it
-// by.
+// by. The advice has the values q's placeholders stand for put back: the
+// client's is as it is, the caller masks the model's (lateMaskedResult).
 func (s *Server) adviceRound(ctx context.Context, q *Request, said []Part, c Part, n int) (Part, Event) {
 	res := Part{Kind: ToolResult, CallID: c.ID}
 	ev := Event{Kind: KAdvice, ID: adviceOutID(c.ID)}

@@ -12,12 +12,12 @@ package sessions
 // session header, and omp's first line is its title, so an omp session is
 // converted for Pi. Claude Code's, Codex's, OpenCode's, Grok Build's, Pi's
 // and omp's sessions are converted for each other (carry_convert.go), and
-// Raft's, Cindy's and Qoder's for them.
+// Raft's, Cindy's and Qoder's for them. Plain claude and claude-magpie
+// read each other's as they are (carry_claude.go).
 
 import (
 	"os"
 	"runtime"
-	"strings"
 
 	"github.com/yetone/magpie/internal/proc"
 )
@@ -44,10 +44,20 @@ var ompThere = func() bool {
 
 // carries are the other agents a session can be carried on in.
 func carries(s Session) []Carry {
-	if s.ReadOnly || s.WSL != "" || s.Path == "" || s.Cwd == "" {
+	if s.WSL != "" || s.Path == "" || s.Gateway {
 		return nil
 	}
-	var out []Carry
+	// Crew can only be copied, never resumed in place. The desktop
+	// asks for a project at conversion time if Crew saved none.
+	if s.Agent == "kirocrew" {
+		if !s.crewHasPrompt {
+			return nil
+		}
+	} else if s.ReadOnly || s.Cwd == "" {
+		return nil
+	}
+	// plain claude's and claude-magpie's the same file (carry_claude.go)
+	out := claudeCarry(s)
 	// Raft's and Cindy's agents keep Pi's own files
 	if (s.Agent == "pi" || s.Agent == "raft" || s.Agent == "cindy") && ompThere() {
 		out = append(out, Carry{Agent: "omp", Command: inFolder(s.Cwd, "omp --fork "+argQuote(s.Path))})
@@ -71,7 +81,7 @@ func inFolder(cwd, run string) string {
 // argQuote is s as one argument of this system's shell.
 func argQuote(s string) string {
 	if runtime.GOOS == "windows" {
-		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+		return proc.PowerShellQuote(s)
 	}
-	return shellQuote(s)
+	return proc.ShellQuote(s)
 }

@@ -254,7 +254,7 @@ func moreSpawnModels(t map[string]json.RawMessage, choices []spawnChoice) bool {
 			}
 		}
 		note := heading + " When multi_agent_v1__spawn_agent is available, its model argument also accepts these catalog IDs. Include them when listing choices: " + string(rawJSON(ids))
-		if settings.Shared().CodexSubagentModel != "" {
+		if settings.Ref().CodexSubagentModel != "" {
 			note += ". A fixed subagent model is configured and takes precedence over the requested model."
 		}
 		t["description"] = rawJSON(desc + "\n\n" + note)
@@ -382,14 +382,15 @@ func spawnChoices(r *http.Request, lead string, codexPath bool) []spawnChoice {
 			at int
 		}
 		var owns []own
-		cached := codexcat.CacheEntries()
+		cached := codexcat.CacheListings()
+		// a hidden one the user typed in is in its list, as codexMerged
+		// has it
+		see := codexVisibility(true)
 		for slug, e := range cached {
-			if v, _ := e["visibility"].(string); v != "list" || hidden[slug] || narrowed && !keep[slug] || leftOut != nil && leftOut(slug) {
+			if see(slug, e.Visibility) != "list" || hidden[slug] || narrowed && !keep[slug] || leftOut != nil && leftOut(slug) {
 				continue
 			}
-			name, _ := e["display_name"].(string)
-			at, _ := e["priority"].(float64)
-			owns = append(owns, own{spawnChoice{slug, name}, int(at)})
+			owns = append(owns, own{spawnChoice{slug, e.Name}, e.Priority})
 		}
 		slices.SortFunc(owns, func(a, b own) int { return cmp.Or(a.at-b.at, strings.Compare(a.slug, b.slug)) })
 		for _, o := range owns {
@@ -410,11 +411,17 @@ func spawnChoices(r *http.Request, lead string, codexPath bool) []spawnChoice {
 		return out
 	}
 	shown, _ := provider.CatalogFor("codex")
-	for _, m := range provider.CodexCatalog(keyListed(r, shown, provider.ModelOff("codex"))) {
+	for _, m := range provider.CodexCatalog(keyListed(r, "codex", shown, provider.ModelOff("codex"))) {
 		if sealed && !provider.CodexAccountModel(m.ID) {
 			continue
 		}
-		out = append(out, spawnChoice{m.ID, m.Name})
+		// a routing group with the user's note on it after its name, as
+		// Codex's own lines give its catalog's description (madeEntry)
+		name := m.Name
+		if m.Note != "" {
+			name += " · " + m.Note
+		}
+		out = append(out, spawnChoice{m.ID, name})
 	}
 	return out
 }

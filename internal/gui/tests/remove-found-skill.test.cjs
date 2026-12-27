@@ -57,7 +57,7 @@ const said = {
     removed: "notes removed",
   },
   zh: {
-    notes: ["将从 Claude Code, Codex 中移除，文件夹移到 magpie 的备份。", "Gemini CLI 中有另一个同名 Skill，那个保持不动。"],
+    notes: ["将从 Claude Code, Codex 中移除，文件夹移到 magpie 的备份。", "Gemini CLI 中有另一个同名技能，那个保持不动。"],
     dev: ["将从 Claude Code 中移除。它链接到的原文件夹保持不动。"],
     grilling: ["将从 Goose 中移除，文件夹移到 magpie 的备份。", `它在 ${HOME}/.agents/skills/grilling 中的条目也会移到备份，不会再有 Agent 从那里读取。`],
   },
@@ -84,7 +84,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
     const open = async (lang, posts, width = 980) => {
       const ctx = await browser.newContext({ viewport: { width, height: 800 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "found"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);

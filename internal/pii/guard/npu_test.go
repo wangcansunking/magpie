@@ -82,7 +82,7 @@ func TestNPUMatchesGo(t *testing.T) {
 	ids = append(ids, 2)
 	want := m.net.logits(ids, Cores())
 	t1 := time.Now()
-	got, err := npuLogits(m.npu, m.net, ids)
+	got, err := npuLogits(m.npu, m.net, ids, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,20 +223,22 @@ func TestFailedNPUReadIsSaid(t *testing.T) {
 		ids[i] = 5
 	}
 	ids[0], ids[len(ids)-1] = 0, 2
-	m.logits(ids, 1)
+	m.logits(ids, 1, nil)
 	if via, _, err := m.Backend(); via != "Level Zero" || err != nil {
 		t.Fatalf("after a good read: %q %v", via, err)
 	}
 	t.Cleanup(func() { npuRead = npuLogits })
-	npuRead = func(*levelzero.Model, *net, []int) ([]float32, error) { return nil, errors.New("device lost") }
-	if lg := m.logits(ids, 1); len(lg) != len(ids)*len(labels) {
+	npuRead = func(*levelzero.Model, *net, []int, []float32) ([]float32, error) {
+		return nil, errors.New("device lost")
+	}
+	if lg := m.logits(ids, 1, nil); len(lg) != len(ids)*len(labels) {
 		t.Fatalf("bert.go read %d logits", len(lg))
 	}
 	if via, d, err := m.Backend(); via != "" || d != "CPU" || err == nil || err.Error() != "device lost" {
 		t.Fatalf("after a failed read: %q %q %v", via, d, err)
 	}
 	npuRead = npuLogits
-	m.logits(ids, 1)
+	m.logits(ids, 1, nil)
 	if via, _, err := m.Backend(); via != "Level Zero" || err != nil {
 		t.Fatalf("after NPU read again: %q %v", via, err)
 	}
@@ -286,6 +288,8 @@ func TestNPUOpenUnderGC(t *testing.T) {
 	defer base.Close()
 	text := "联系人：张三，电话 13800138000，邮箱 zhangsan@example.com。"
 	want := base.Find(text)
+	// After Close the CPU reads the text. Its int8 scores can differ from the NPU float16 scores.
+	wantCPU := (&Model{tok: base.tok, net: base.net}).Find(text)
 	if len(want) == 0 {
 		t.Fatal("expected PII spans")
 	}
@@ -327,8 +331,8 @@ func TestNPUOpenUnderGC(t *testing.T) {
 			t.Fatalf("iter %d Find = %v, want %v", i, got, want)
 		}
 		m.Close()
-		if got := m.Find(text); !reflect.DeepEqual(got, want) { // on the CPU
-			t.Fatalf("iter %d Find after Close = %v, want %v", i, got, want)
+		if got := m.Find(text); !reflect.DeepEqual(got, wantCPU) {
+			t.Fatalf("iter %d Find after Close = %v, want %v", i, got, wantCPU)
 		}
 	}
 }
@@ -404,7 +408,7 @@ func TestNPUCheckReadsTheProbe(t *testing.T) {
 	t.Cleanup(func() { npuRead, openNPU = npuLogits, openLevelZero })
 	openNPU = func(string, *net) (*levelzero.Model, bool, error) { return &levelzero.Model{}, true, nil }
 	var read []int
-	npuRead = func(_ *levelzero.Model, nt *net, ids []int) ([]float32, error) {
+	npuRead = func(_ *levelzero.Model, nt *net, ids []int, _ []float32) ([]float32, error) {
 		read = ids
 		return nt.logits(ids, 1), nil
 	}
@@ -423,7 +427,7 @@ func TestNPUCheckReadsTheProbe(t *testing.T) {
 	}
 	// every token's top label moved one along: the check fails, Load
 	// reads on the CPU and says why
-	npuRead = func(_ *levelzero.Model, nt *net, ids []int) ([]float32, error) {
+	npuRead = func(_ *levelzero.Model, nt *net, ids []int, _ []float32) ([]float32, error) {
 		got := nt.logits(ids, 1)
 		k := nt.labels
 		for i := 0; i+k <= len(got); i += k {
@@ -438,7 +442,9 @@ func TestNPUCheckReadsTheProbe(t *testing.T) {
 	if m.npu != nil || m.NPUErr == nil || !strings.Contains(m.NPUErr.Error(), "labels a check other") {
 		t.Fatalf("an NPU that labels otherwise was kept: npu %v, %v", m.npu != nil, m.NPUErr)
 	}
-	npuRead = func(*levelzero.Model, *net, []int) ([]float32, error) { return nil, errors.New("device lost") }
+	npuRead = func(*levelzero.Model, *net, []int, []float32) ([]float32, error) {
+		return nil, errors.New("device lost")
+	}
 	if m, err = Load(d); err != nil {
 		t.Fatal(err)
 	}

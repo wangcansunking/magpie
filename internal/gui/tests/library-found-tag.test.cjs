@@ -1,5 +1,5 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// A server (or skill) under "In your agents" that differs in many agents
+// A server (or skill) in the "In your agents" part that differs in many agents
 // (Hank on Discord): its "differs in Codex, Antigravity CLI, … TRAE CN"
 // tag named every agent, took the row's width and pushed its Bring in and
 // trash out. The tag names two and counts the rest ("… and 6 more"), its
@@ -63,6 +63,7 @@ const tags = {
   "zh-TW": { many: "Codex, Antigravity CLI 等 6 個 中不同", one: "Codex 中不同" },
   ja: { many: "Codex, Antigravity CLI ほか 6 件 では異なります", one: "Codex では異なります" },
   de: { many: "abweichend in Codex, Antigravity CLI und 6 weitere", one: "abweichend in Codex" },
+  ko: { many: "Codex, Antigravity CLI 외 6개에서 다름", one: "Codex에서 다름" },
 };
 
 const LANGS = (process.env.LANGS || "en,zh,zh-TW,ja,de").split(",");
@@ -81,7 +82,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     for (const lang of LANGS) for (const tab of ["mcp", "skills"]) {
       await t.test(`${lang} ${tab}`, async () => {
         const ctx = await browser.newContext({ viewport: { width: WIDTHS[0], height: 800 } });
-        await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); } catch {} }, tab);
+        await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); localStorage.setItem("magpie.skillPart", "found"); localStorage.setItem("magpie.mcpPart", "found"); } catch {} }, tab);
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
@@ -125,9 +126,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             // the buttons take a click where they are: nothing lies over them
             for (const k of ["bring", "rm"]) {
               const sel = k === "bring" ? "button.action" : "button.lib-icon.danger";
-              await r.locator(":scope > " + sel).evaluate((e) => e.scrollIntoView({ block: "center" }));
-              const b = await r.locator(":scope > " + sel).evaluate((e) => { const b = e.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height }; });
-              const hit = await page.evaluate(([x, y, sel]) => { const e = document.elementFromPoint(x, y); return e?.closest(sel) ? "" : (e ? e.tagName + "." + e.className + " in " + e.parentElement?.className : "nothing") + " at " + [x, y, innerHeight]; }, [b.x + b.w / 2, b.y + b.h / 2, sel]);
+              const hit = await r.locator(":scope > " + sel).evaluate((button) => {
+                button.scrollIntoView({ block: "center", behavior: "instant" });
+                const box = button.getBoundingClientRect();
+                const x = box.x + box.width / 2, y = box.y + box.height / 2;
+                const target = document.elementFromPoint(x, y);
+                if (button.contains(target)) return "";
+                return (target ? target.tagName + "." + target.className : "nothing") + " at " + [x, y, innerHeight];
+              });
               assert.equal(hit, "", `${where} ${name}: its ${k} is covered`);
             }
           }

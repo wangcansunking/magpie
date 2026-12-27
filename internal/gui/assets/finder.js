@@ -190,7 +190,10 @@ window.setFind = function () {
   const none = $("#setNone"), typed = $("#setQ").value.trim();
   none.hidden = any && !near;
   none.classList.toggle("set-near", near);
-  none.textContent = near ? t("Settings related to “{q}”", { q: typed }) : t("No setting matches “{q}”", { q: typed });
+  // written only when it says something else: a write is a change in the view,
+  // which searches again (app.js), every frame for as long as words are typed
+  const line = near ? t("Settings related to “{q}”", { q: typed }) : t("No setting matches “{q}”", { q: typed });
+  if (none.textContent !== line) none.textContent = line;
 };
 
 // a place's words: its English and the reader's language, lower case
@@ -213,10 +216,11 @@ async function goTo(v) {
   return show(v);
 }
 // at a place on a page now shown: in sight when the click asked, and lit
-function landAt(n, go, v) {
+// unless it is a whole sheet (light false)
+function landAt(n, go, v, light = true) {
   if (!n) return;
   if (go) { n.scrollIntoView({ block: "center" }); arrived($("#view-" + v)); }
-  lightUp(n);
+  if (light) lightUp(n);
 }
 // a page's control drawn a moment after it is shown (a plugin page's tabs)
 async function drawn(sel) {
@@ -301,6 +305,8 @@ function places() {
   const libIds = Array.isArray(libShown) ? new Set(libShown.map(([id]) => id)) : null;
   tabs("library", libIds ? LIB_TABS.filter(([id]) => libIds.has(id)) : LIB_TABS, (id) => `#view-library .lib-tabs .opt[data-seg="${id}"]`);
   tabs("usage", USE_TABS, (id) => `#usageTab .opt[data-seg="${id}"]`);
+  // the agents on other computers (remoteagents.js), not in the panel
+  if (mode !== "panel") tabs("agents", [["others", "Other computers"]], (id) => `#view-agents .ra-head .opt[data-seg="${id}"]`);
   if (pageOn("providers")) {
     for (const p of providers?.providers || []) {
       const name = p.name || p.id;
@@ -322,7 +328,9 @@ function places() {
           if (m === n) break;
           n = m;
         }
-        if (view === "providers") landAt(n, go, "providers");
+        // a field is lit; the editor opened for the provider's name is
+        // left as Providers opens it, never tinted green (enocxzlw on X)
+        if (view === "providers") landAt(n, go, "providers", !n?.matches(".editor"));
       };
       const of = (name + " " + p.id).toLowerCase();
       out.push({ page: "providers", key: "p:" + p.id, name, own: of, open: open(null) });
@@ -379,7 +387,7 @@ function elseFind(fq, dry) {
       const r = el("div", "row pref find-row");
       r.dataset.key = x.key;
       const who = el("div", "who");
-      who.append(el("div", "name", x.name));
+      who.append(el("div", x.key === v ? "name page-name" : "name", x.name));
       if (x.sub) who.append(el("div", "sub", x.sub));
       const go = el("button", "text", t("Open"));
       go.type = "button";

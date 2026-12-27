@@ -38,8 +38,8 @@ package provider
 // CLI would (codexBody), and which take fields Codex CLI adds by choice
 // (access_programs, OpenAI's Daybreak, magpie-releases#18). On it the
 // fields codexBody decides for the backend to answer at all — not stored,
-// tool_choice auto, its reasoning carried — can't be set either
-// (codexOwned).
+// a tool_choice (the client's, else auto), its reasoning carried — can't
+// be set either (codexOwned).
 
 import (
 	"bytes"
@@ -75,13 +75,14 @@ var ExtraBodyReserved = []string{"model", "stream", "messages", "input", "conten
 
 // codexOwned are the fields of a ChatGPT account's request that extraBody
 // can't set beside ExtraBodyReserved: codexBody sets them on every request
-// as Codex CLI does, and the backend turns a request away without them
+// as Codex CLI does (tool_choice the client's own when it sent one), and
+// the backend turns a request away without them
 // (store true, a request that keeps nothing without its sealed reasoning).
 var codexOwned = []string{"store", "tool_choice", "include"}
 
 // extraBodyTakes says p's requests take extraBody's fields, and which
 // fields beside ExtraBodyReserved it can't set.
-func (p Provider) extraBodyTakes() (owned []string, ok bool) {
+func (p *Provider) extraBodyTakes() (owned []string, ok bool) {
 	switch {
 	case p.Account == nil:
 		return nil, true
@@ -149,7 +150,7 @@ func cleanExtraBody(e ExtraBody) ExtraBody {
 // package's comment says; c is the conversation for ${sessionId} and
 // ${threadId}, its Subagent for ${subagentId}. A body that isn't a JSON
 // object goes as it came.
-func (p Provider) WithExtraBody(body []byte, c Conversation) []byte {
+func (p *Provider) WithExtraBody(body []byte, c Conversation) []byte {
 	owned, takes := p.extraBodyTakes()
 	if len(p.ExtraBody) == 0 || !takes {
 		return body
@@ -194,7 +195,7 @@ func (p Provider) WithExtraBody(body []byte, c Conversation) []byte {
 // a string. A group's member, or an agent's pick, sent fast on the
 // provider is sent at it when it is Ultrafast: fast is never sent slower
 // than the user asked of the provider (the gateway's member tries).
-func (p Provider) ExtraTier() (tier string, forced bool) {
+func (p *Provider) ExtraTier() (tier string, forced bool) {
 	if _, takes := p.extraBodyTakes(); !takes {
 		return "", false
 	}
@@ -235,7 +236,7 @@ func withSession(v any, c Conversation) any {
 // puts on it. The conversation names no subagent, so ${subagentId} in an
 // extra body value goes out filled with "". A body for an embeddings or
 // rerank url (tinyRetrieval) goes as it is, as the gateway sends one.
-func (p Provider) tested(ctx context.Context, sent, url, body string) (context.Context, []byte) {
+func (p *Provider) tested(ctx context.Context, sent, url, body string) (context.Context, []byte) {
 	c := OwnConversation("magpie-test-")
 	ctx = WithSentName(WithConversation(ctx, c), p.ID, sent)
 	if strings.HasSuffix(url, "/embeddings") || strings.HasSuffix(url, "/rerank") {

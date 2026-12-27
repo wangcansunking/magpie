@@ -32,7 +32,8 @@ import (
 // (concurrency.go), right before it is sent, so the time the minute counts
 // is when it really goes. Like a full lane, a key or account with no room
 // in the minute gives way to another of its provider's, or of its routing
-// group, that has room now (laneMate).
+// group, that has room now (laneMate), unless the group waits for a full
+// member (Group.WaitFull): then only another of its provider's.
 //
 // The count is kept as each request's time to go, past and to come: room
 // is there when fewer than the limit fall in the last minute, and else the
@@ -232,9 +233,9 @@ type rpmKey struct{}
 func meterWho(p provider.Provider) string {
 	switch {
 	case p.Account != nil && p.Account.User != "":
-		return candidate{p: p}.restKey()
+		return (&candidate{p: p}).restKey()
 	case p.Account == nil && p.Key != "":
-		return candidate{p: p}.who()
+		return (&candidate{p: p}).who()
 	}
 	return p.ID
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yetone/magpie/internal/coderun"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
@@ -14,6 +15,10 @@ import (
 // a temp dir of their own: what they leave in it is theirs, and a skill's
 // download left there fails the run (#2321).
 func TestMain(m *testing.M) {
+	// started by run_code, as magpie is, to run a script
+	if coderun.Helping() {
+		os.Exit(coderun.Main())
+	}
 	// started as magpie's own image, image recognition, web search,
 	// browser, memory or artifacts server (Args mcp image, mcp vision,
 	// mcp search, ...): the fake server, for the hub to take it for that one
@@ -35,6 +40,9 @@ func TestMain(m *testing.M) {
 	// Codex given its servers by their commands, as the tests expect;
 	// mcp_run_test.go turns it on
 	runOn = false
+	// and the router as its address: the proxy of the machine the tests
+	// run on is not theirs to read (mcp_hub_bridge_test.go reads a fake)
+	codexProxied = func(string, string) bool { return false }
 	nativeDelivery = false // no test runs an agent's plugin command but its own fake
 	code := testenv.Run(m)
 	forgetProbes()

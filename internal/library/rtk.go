@@ -359,8 +359,12 @@ func openCodeBlocked(a *agent.Agent) string {
 	return fmt.Sprintf("OpenCode %s needs RTK 0.52 or newer, and this RTK is %s, whose plugin is written for OpenCode 1: OpenCode 2 refuses to load it (github.com/rtk-ai/rtk/issues/4311). Update RTK (brew upgrade rtk, or its installer again), then switch it on", v, r)
 }
 
-// openCode2 says whether OpenCode version v is 2 or later.
+// openCode2 says whether OpenCode version v is 2 or later: a build off
+// one of OpenCode 2's channels (0.0.0-dev-1431) is.
 func openCode2(v string) bool {
+	if agent.OpenCodeChannelBuild(v) {
+		return true
+	}
 	major, _, _ := strings.Cut(v, ".")
 	return major != "" && major != "0" && major != "1"
 }
@@ -460,7 +464,7 @@ var openCodeVersion = func() string {
 	defer cancel()
 	cmd := proc.ProbeContext(ctx, bin, "--version")
 	cmd.Stdin = nil
-	out, err := cmd.Output()
+	out, err := proc.OutputOf(cmd)
 	if err != nil {
 		return ""
 	}
@@ -916,7 +920,7 @@ func rtkGain(bin string) (*RTKGain, []RTKDay, string) {
 	cmd.Stdin = nil
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
+	if err := proc.RunOf(cmd); err != nil {
 		said := installerSaid(stderr.String()+"\n"+stdout.String(), 3)
 		if said == "" {
 			said = err.Error()
@@ -1106,7 +1110,7 @@ func rtkInstall(bin string, a *agent.Agent) error {
 	}
 	var env []string
 	if sp.withClaude {
-		tmp, err := os.MkdirTemp("", "magpie-rtk-")
+		tmp, err := appdir.MkdirTemp("", "magpie-rtk-")
 		if err != nil {
 			return err
 		}

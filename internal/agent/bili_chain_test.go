@@ -32,6 +32,10 @@ func TestBiliChainIsStillMagpie(t *testing.T) {
 	t.Setenv("ASTRBOT_ROOT", "")
 	writeFile(t, filepath.Join(home, ".astrbot", "data", "cmd_config.json"), astrbotConfig)
 	qwenpawFixture(t, home)
+	// Open DeepTutor, once it has made its model catalog
+	deeptutorFixture(t, home)
+	// Pi Roam, once it has started a Pi
+	piRoamAdd(t, home, "default", "")
 	setPort(t, 3592)
 	const gw = "http://127.0.0.1:3592"
 	const lane = "http://127.0.0.1:18787/bili/"
@@ -42,6 +46,9 @@ func TestBiliChainIsStillMagpie(t *testing.T) {
 		}
 		var key, want string
 		for _, g := range a.Fields {
+			if g.Options == nil { // a text setting (Codex's account name)
+				continue
+			}
 			for _, o := range g.Options(a.Values()) {
 				if want == "" && (o.Ref == "fake/m1" || o.Value == magpieID) {
 					key, want = g.Key, o.Value
@@ -281,6 +288,9 @@ func TestBiliChainFollowsPortMove(t *testing.T) {
 		}
 		var key, want string
 		for _, g := range a.Fields {
+			if g.Options == nil { // a text setting (Codex's account name)
+				continue
+			}
 			for _, o := range g.Options(a.Values()) {
 				if want == "" && (o.Ref == "fake/m1" || o.Value == magpieID) {
 					key, want = g.Key, o.Value

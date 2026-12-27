@@ -1,15 +1,17 @@
 package sessions
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -77,15 +79,27 @@ func numbersOnly(c Call) Call {
 // moved elsewhere being the same: a Claude message id with its request id
 // (two requests can share a message id, #9382), else the response id,
 // else its session, time, model and tokens.
-func keptKey(c *Call) string {
+func keptKey(c *Call) string { return string(appendKeptKey(nil, c)) }
+
+// appendKeptKey appends keptKey of c to b.
+func appendKeptKey(b []byte, c *Call) []byte {
+	b = append(b, c.Agent...)
 	switch {
 	case c.Msg != "":
-		return c.Agent + "\x00m\x00" + c.Msg + "\x00" + c.RequestID
+		b = append(append(b, "\x00m\x00"...), c.Msg...)
+		return append(append(b, 0), c.RequestID...)
 	case c.ResponseID != "":
-		return c.Agent + "\x00r\x00" + c.ResponseID
+		return append(append(b, "\x00r\x00"...), c.ResponseID...)
 	}
-	return fmt.Sprintf("%s\x00s\x00%s\x00%d\x00%s\x00%d/%d/%d/%d/%d", c.Agent, c.Session, c.Time.UnixNano(), c.Model,
-		c.Input, c.Output, c.CacheRead, c.CacheWrite, c.Reasoning)
+	b = append(append(b, "\x00s\x00"...), c.Session...)
+	b = strconv.AppendInt(append(b, 0), c.Time.UnixNano(), 10)
+	b = append(append(b, 0), c.Model...)
+	sep := byte(0)
+	for _, n := range [...]int{c.Input, c.Output, c.CacheRead, c.CacheWrite, c.Reasoning} {
+		b = strconv.AppendInt(append(b, sep), int64(n), 10)
+		sep = '/'
+	}
+	return b
 }
 
 // keptMonthOf is the month file c goes in.
@@ -263,11 +277,13 @@ func keptChange(path string, change func([]keptCall) ([]keptCall, bool)) error {
 }
 
 // keptLock takes this magpie's and every other magpie's hold on the
-// month files.
+// month files, for a change of them (kept_marks.go follows each).
 func keptLock() func() {
 	keptWrite.Lock()
 	unlock, _ := filelock.Lock(filepath.Join(keptCallsDir(), ".lock"), filelock.Wait)
+	keptChanging()
 	return func() {
+		keptChanged()
 		unlock()
 		keptWrite.Unlock()
 	}
@@ -376,10 +392,20 @@ func withKept(live []Call, since time.Time, agent string) []Call {
 	// a live call alike takes out every kept call alike: its file is back
 	// (moved, put back). One for one would take one more out on each read,
 	// so what is counted would shrink read by read.
-	msgs, keys := msgCalls{}, map[string]bool{}
+	// msgs holds only the live calls of a message some kept call is of:
+	// has asks of a message only its own calls, in their order. Every
+	// live call's was a map of the period's every message, ~164MB made
+	// on an All page's first read on a test Mac's history.
+	keptMsgs := map[string]struct{}{}
+	for i := range kept {
+		if kept[i].Msg != "" {
+			keptMsgs[kept[i].Msg] = struct{}{}
+		}
+	}
+	msgs, keys := newMsgCalls(), map[string]bool{}
 	for i := range live {
 		c := &live[i]
-		if c.Msg != "" {
+		if _, ok := keptMsgs[c.Msg]; ok && c.Msg != "" {
 			msgs.seen(c)
 		}
 		if sessions[[2]string{c.Agent, c.Session}] {
@@ -388,7 +414,7 @@ func withKept(live []Call, since time.Time, agent string) []Call {
 	}
 	n := len(live)
 	var again []Call // kept, and read from a live file too
-	kmsgs := msgCalls{}
+	kmsgs := newMsgCalls()
 	for i := range kept {
 		c := &kept[i]
 		if c.Msg != "" && msgs.has(c) || keys[keptKey(c)] {
@@ -403,7 +429,7 @@ func withKept(live []Call, since time.Time, agent string) []Call {
 	if len(live) > n {
 		sortCalls(live)
 	}
-	keptDrop(again)
+	keptDrop(again, 0)
 	return live
 }
 
@@ -430,9 +456,10 @@ func keptSessionsIn(months []keptListed) map[string]map[string]bool {
 
 // keptDrop takes out the kept calls that are one of calls (keptKey): calls
 // read from a live file again. A month file none of them is in is left
-// unread and unwritten. It says whether every month file was looked at and
-// none had one of calls to take out.
-func keptDrop(calls []Call) (none bool) {
+// unread and unwritten. It gives the month files' stamp (keptStamp) as it
+// left them, and whether what it took out is all that changed since they
+// were at stamp.
+func keptDrop(calls []Call, stamp uint64) (left uint64, only bool) {
 	by := map[string]map[string]bool{}
 	for i := range calls {
 		c := &calls[i]
@@ -455,10 +482,11 @@ func keptDrop(calls []Call) (none bool) {
 		}
 	}
 	if len(some) == 0 {
-		return true
+		return stamp, keptNow() == stamp
 	}
 	slices.Sort(some)
 	defer keptLock()()
+	only = keptNow() == stamp
 	for _, p := range some {
 		keys := by[p]
 		err := keptChange(p, func(had []keptCall) ([]keptCall, bool) {
@@ -467,9 +495,10 @@ func keptDrop(calls []Call) (none bool) {
 		})
 		if err != nil {
 			log.Printf("sessions: kept calls read again from their files stay in %s: %v", p, err)
+			only = false
 		}
 	}
-	return false
+	return keptChanged(), only
 }
 
 // keptSources are the month files as call sources, read by ReadCallSource.
@@ -506,13 +535,77 @@ func forgetKeptReads() {
 
 // sortCalls sorts cs newest first, as callsFor gives them.
 func sortCalls(out []Call) {
-	sort.SliceStable(out, func(i, j int) bool {
-		if !out[i].Time.Equal(out[j].Time) {
-			return out[i].Time.After(out[j].Time)
+	if len(out) < 2 {
+		return
+	}
+	i := 1
+	for i < len(out) && callBefore(&out[i-1], &out[i]) <= 0 {
+		i++
+	}
+	if i == len(out) {
+		return // in order already, as a stable sort would leave it
+	}
+	if len(out) > math.MaxInt32 {
+		sort.SliceStable(out, func(i, j int) bool { return callBefore(&out[i], &out[j]) < 0 })
+		return
+	}
+	// sort.SliceStable moved the ~380-byte calls themselves, by
+	// reflection, many times over: 1.08 s for a test Mac's 1.2M calls of
+	// a cold All read, files read oldest first and the calls wanted
+	// newest first. A 16-byte key of each call's time and place is sorted
+	// instead (30 ms), its place breaking the last tie as a stable sort's
+	// order would, and each call is then moved once.
+	type key struct {
+		sec      int64
+		nsec, at int32
+	}
+	keys := make([]key, len(out))
+	for i := range out {
+		keys[i] = key{out[i].Time.Unix(), int32(out[i].Time.Nanosecond()), int32(i)}
+	}
+	order := func(a, b key) int {
+		if a.sec != b.sec {
+			return cmp.Compare(b.sec, a.sec)
 		}
-		if out[i].File != out[j].File {
-			return out[i].File > out[j].File
+		if a.nsec != b.nsec {
+			return cmp.Compare(b.nsec, a.nsec)
 		}
-		return out[i].To > out[j].To
-	})
+		if c := callBefore(&out[a.at], &out[b.at]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.at, b.at)
+	}
+	slices.SortFunc(keys, order)
+	// keys[i].at is the call that goes to i: each cycle is followed once
+	for i := range keys {
+		if keys[i].at < 0 || int(keys[i].at) == i {
+			continue
+		}
+		held, j := out[i], i
+		for {
+			k := int(keys[j].at)
+			keys[j].at = -1
+			if k == i {
+				out[j] = held
+				break
+			}
+			out[j] = out[k]
+			j = k
+		}
+	}
+}
+
+// callBefore is sortCalls' order of two calls: the later first, and of
+// one time the greater File, then the greater To.
+func callBefore(a, b *Call) int {
+	if !a.Time.Equal(b.Time) {
+		if a.Time.After(b.Time) {
+			return -1
+		}
+		return 1
+	}
+	if a.File != b.File {
+		return -cmp.Compare(a.File, b.File)
+	}
+	return -cmp.Compare(a.To, b.To)
 }

@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -34,6 +35,8 @@ func TestProviderSaveLocalPresetAtItsURLs(t *testing.T) {
 		{"omlx", "oMLX", "http://127.0.0.1:2/v1", "http://127.0.0.1:2/v1", "http://127.0.0.1:2", "http://127.0.0.1:2/v1"},
 		{"lmstudio", "LM Studio", "http://127.0.0.1:3/v1", "", "", ""},
 		{"llamacpp", "llama.cpp", "http://127.0.0.1:4/v1", "", "http://127.0.0.1:4", "http://127.0.0.1:4/v1"},
+		{"strata", "Strata", "http://127.0.0.1:5/v1", "http://127.0.0.1:5/v1", "http://127.0.0.1:5", ""},
+		{"magnitude", "Magnitude", "http://127.0.0.1:6/inference/v1", "", "http://127.0.0.1:6/inference/anthropic", ""},
 	} {
 		// at the default, as the editor sends it with no address: no URLs
 		post(`{"id":"` + c.id + `","name":"` + c.name + `","preset":"` + c.id + `","key":"","new":true}`)
@@ -67,6 +70,8 @@ func TestProviderSaveLocalPresetAtItsURLs(t *testing.T) {
 		m.ID, m.Chat, m.Responses, m.Anthropic, m.Decide = "", "", "", "", ""
 		d.Name, m.Name = "", ""
 		d.Models, m.Models = nil, nil
+		// when each was saved is not the preset's (Provider.Edited)
+		d.Edited, m.Edited = time.Time{}, time.Time{}
 		if d.Preset != c.id || d.Icon != c.id || !reflect.DeepEqual(d, m) {
 			t.Fatalf("%s moved lost its preset's: default %+v\nmoved %+v", c.id, d, m)
 		}

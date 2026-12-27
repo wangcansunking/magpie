@@ -125,8 +125,17 @@ func saveFastGroup(t *testing.T, members, fast []string) {
 
 func postProto(t *testing.T, s *Server, path, body string) Route {
 	t.Helper()
+	return postProtoFrom(t, s, "", path, body)
+}
+
+// postProtoFrom is postProto by an agent at from, "" for httptest's.
+func postProtoFrom(t *testing.T, s *Server, from, path, body string) Route {
+	t.Helper()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", path, strings.NewReader(body))
+	if from != "" {
+		req.RemoteAddr = from
+	}
 	if strings.HasSuffix(path, "/messages") {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
@@ -334,7 +343,8 @@ func TestWithFastWire(t *testing.T) {
 		want        bool
 	}{
 		{"api.anthropic.com", "claude-opus-5-5", true},
-		{"api.anthropic.com", "claude-opus-4-8-20260101", true},
+		{"api.anthropic.com", "claude-opus-4-8-20260101", false}, // taken away on 11-30
+		{"api.anthropic.com", "claude-fable-5-2", true},
 		{"api.anthropic.com", "claude-sonnet-5", false},
 		{"relay.example", "claude-opus-5-5", false},
 	} {

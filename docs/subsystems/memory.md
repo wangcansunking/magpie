@@ -119,8 +119,14 @@ still judges by `fromBrowser`.
   computer's. A `dir:` project is kept under `dir:remote:<key id>:`, apart
   from this computer's folders and other keys'. Its root is a folder there
   (`elsewhere`): a relative `project` isn't looked for here, nor its
-  instruction files (`TestMemoryMCPRemoteProjectHeaders`, #8880). Without
-  the headers it saves globally or names a project by its key.
+  instruction files (`TestMemoryMCPRemoteProjectHeaders`, #8880). A root on
+  a stranger's computer (`\\host.example\share`, `uncpath`) isn't kept,
+  whatever this system is, as memories sync to the user's Windows
+  computers, which would send that host the user's sign-in; one kept
+  before, synced or restored is never looked at (`projectHere`,
+  `projectFilesNote`; `TestMemoryMCPKeepsNoFolderOnAStrangersComputer`,
+  `TestDigestLooksAtNoFolderOnAStrangersComputer`). Without the headers it
+  saves globally or names a project by its key.
 
 - The Library offers it in the market as `magpie-memory`
   ([market.go](../../internal/library/market.go)), run as
@@ -353,14 +359,90 @@ further (`State.Since`), unless a range is picked.
   and the row says how many (`State.Left`) (`TestBacklogReadAtOnce`,
   `TestStopEndsTheRun`). Before, every run read 10, and 400 took 40
   hours (RealZeroP27 on X).
+- An agent magpie learns to read after someone switched this on (`later`:
+  dsh, Cline, Droid, Alma) doesn't have all its old conversations sent on the update. It
+  starts as learning itself does when first switched on: the last seven
+  days before the first run that could read it (`State.From`,
+  `startLater`), whatever range was picked before, for the hourly run and
+  Read now alike. A range picked after it, or switching off and on, looks
+  back on it as far as on every agent (`State.start`)
+  (`TestAgentReadableLaterStartsAWeekBack`, `TestLaterAgentInANewStart`).
+  An agent added to `sessions.HasTranscript` is added to `later` in the
+  same commit (`TestEveryReadableAgentHasAStart`). Consent, masking and
+  routing are the same for every agent: there is one switch, off until
+  switched on, and one request path (below).
 - State is `distill.json` beside the `memory` folder (`memdistill.Path`):
   the switch, the model, the reasoning level, the range, Keep, the
   conversations done, and the last run's time, counts, error and how
   many it left. A
-  conversation's mark is dropped once it is before `Since`, or older
-  than 30 days and past the oldest conversation listed; before that a
-  conversation older than 30 days was read again every hour
-  (`TestOldConversationReadOnce`). It is written through temp-and-rename
+  conversation's mark is dropped only once it is older than 30 days and
+  past the oldest conversation listed; before that a conversation older
+  than 30 days was read again every hour
+  (`TestOldConversationReadOnce`). A mark before `Since` is kept: it was
+  dropped then, so switching off and on, or a shorter range and then a
+  longer one, read those conversations again
+  (`TestRangeChangesReadNothingAgain`, `TestOffAndOnReadsNothingAgain`).
+- Each conversation read has a cursor (`State.Cursors`, `Cursor`): the
+  parts sent, numbered as `sessions.TranscriptAfter` numbers them, a
+  hash of the 8 parts before it (`partsSum`, `sumMax`) and when it was set
+  (`At`). A conversation that goes on is read from 8 parts before it
+  (`lead`); the last two turns read before go with the new part as
+  context only ("Earlier (already read, context only)"), and quotes are
+  checked against what is sent alone, so nothing read before is proposed
+  again (`TestNewTurnAloneSent`). No user turn since the cursor asks no
+  model (`TestNoNewUserTurnAsksNoModel`); a hash that no longer matches,
+  the last part's the same and one before it written again included, or
+  a conversation now shorter, is read whole
+  (`TestRewrittenSessionReadWhole`,
+  `TestRewrittenBeforeTheLastPartReadWhole`).
+- What is sent (`upTo`) is the new part in order until 24,000 bytes
+  (`budget`); the cursor goes to the last part sent and the rest is sent
+  next run, nothing left out between (`TestBudgetLeavesTheRestForNextRun`).
+  One turn alone over the budget is cut to it and counted sent, so a read
+  never stands still. Before, the middle of a long part was dropped for
+  good. A conversation longer than one read (`Cut` of an agent's file)
+  is read on from its cursor and marked done only once its end is read
+  (`TestCutSessionReadOn`). A read with no user turn and more after it
+  moves the cursor past it, up to 20 such reads a run (`hops`), and is
+  never marked done; one user turn with more after it is sent, `MinTurns`
+  being for a conversation known to be short
+  (`TestCutWithFewTurnsNotDoneUnread`). A gateway-only conversation is read
+  whole and sliced; its `Cut` (first turns dropped past the 128 kept, a
+  turn cut as it was recorded, a last line half-written) reads the same
+  again, so it is never more to read (`readOn`, `TestGatewaySessionSliced`),
+  but what of it didn't fit in what was sent is (`TestGatewayUnsentReadOn`).
+- The cursor and the mark move only once the model answered and what it
+  found was saved: a failed request (`TestModelErrorKeepsTheCursor`), an
+  answer with no JSON array or one that doesn't read (`parse` tells it
+  from `[]`, nothing found), or a save that fails (`keep`; a memory
+  `memory.Save` turns away as no memory, `memory.IsInvalid`, is only left
+  out) leave both, and the part is sent again next run; the run's error
+  says which (`TestUnreadableAnswerKeepsTheCursor`). A cursor of a
+  conversation never marked done goes once it is over 30 days old and the
+  conversation is no longer listed (`TestOrphanCursorForgotten`). The
+  page's view leaves the marks and cursors out. All these fields are
+  `omitempty`: a `distill.json` from before reads as it did, and one
+  written now reads in an older build (`TestOldStateReadsBothWays`); a
+  cursor from before the 8-part hash doesn't match, and its conversation
+  is read whole once.
+- The request lists the newest 40 memories the user threw away that are
+  everyone's or the conversation's project's (`memory.DismissedFor`, kept
+  by scope in `dismissedScoped`, 200 a scope, this computer's alone: a
+  sync carries `dismissed` only), newest first, within 3000 characters,
+  and the instructions leave out what is in "Rejected" in any words
+  (`TestRequestNamesRejected`). Another project's are never shown to the
+  model (`TestRejectedOfAnotherProjectNotSent`,
+  `TestDismissedForKeepsProjectsApart`). A proposal alike one of any
+  scope (`memory.Dismissed`; letters and digits, rune pairs' Jaccard of
+  0.6 or more, `dismissedSimThreshold`, each 8 or more long) isn't saved
+  and is counted in `State.Skipped`, unless the two differ in how often
+  they say no, in their numbers, or in the side of a pair of opposites
+  they name (Chinese or English, enable or disable, upload or download;
+  `guard`): "不上传到云盘" is never the "上传到云盘" thrown away, nor port
+  9090 port 8080 (`TestAlikeButOppositeKept`). A shorter one is compared
+  whole, as `memory.Save` does, and one alike only a memory waiting or in
+  use is saved as before, which is what
+  confirms it (#8712, `TestRejectedSaidAgainLeftOut`). It is written through temp-and-rename
   under a file lock; an unreadable file runs nothing
   (`TestUnreadableStateRunsNothing`). A model's listed id changed through
   `provider.SetModelID` also updates this exact model pick through
@@ -388,7 +470,7 @@ further (`State.Since`), unless a range is picked.
 - The conversations are those the Sessions page lists (`listed`): the
   agents' own files, read-only ones included (the Antigravity app's,
   Cursor's editor's), and the sessions only the gateway recorded
-  (`usage.ListedGateway`, as the page lists them), each read where it is
+  (`usage.GatewayBeside`, as the page lists them), each read where it is
   kept (`transcriptOf`, `sessions.GatewayTranscript` for a gateway-only
   one). Before, only the files were read, and an agent seen only through
   the gateway was never learnt from (bxgz233 on X: 1000+ WorkBuddy
@@ -398,7 +480,29 @@ further (`State.Since`), unless a range is picked.
   (`sessions.HasTranscript`); `noTranscriptYet` in sessions' tests names
   the agents listed without one. Hermes Agent was one until its rows were
   read (`hermesTranscript`, every profile's `state.db`; CFK on Discord,
-  `TestHermesSessionsRead`).
+  `TestHermesSessionsRead`). DeepSeek Harness, the CLI and the Desktop
+  app, was one until `dshTranscript` (`transcript_dsh.go`; lcc580 on X,
+  Desktop 0.3.0-rc4, `TestDshSessionsRead`): the Sessions page listed its
+  files, packed ones (`session.v4.jsonl.zstd`) too, and nothing read
+  their words. A dsh event says who wrote a message (`source.kind`):
+  `user` is the user's, a relayed one (`agent-message`, `team-message`,
+  `im`) or one typed by a reader of a shared session is someone else's
+  (`Part.By`), and every other kind is dsh's own, context
+  (`TestDshTranscript`, `TestDshTranscriptOthersWords`).
+  Cline followed (`clineTranscript`, `TestClineTranscript`): a message's
+  `metadata` (`kind`, `displayRole`, `displayOnly`, `userRunSpan`) says
+  which ones Cline wrote as the user, and a prompt's words stand in
+  `<user_input>`, apart from the notices beside them (`clineTyped`).
+  Droid followed (`droidTranscript`, `TestDroidTranscript`): a message it
+  keeps from its own views (`visibility`, `isUserVisible`,
+  `hiddenFromUserViews`, a hook's) is context, as are the tags it puts in
+  a prompt (`droidTags`), and one from another session, `droid exec` or
+  an automation (`sender`, `userMessageSource`) is not the user's
+  (`droidBy`).
+  Alma followed (`almaTranscript`, `TestAlmaTranscript`), the last one
+  named there: the messages its thread shows (`metadata.activePath`), a
+  turn no person took told by Alma's own rule (`almaBy`), and what it
+  wrote before a message from a chat split off as context (`almaTyped`).
 - A turn counts by what the user said, a user `text` part. WorkBuddy
   (and WorkBuddy AI, CodeBuddy Code) writes each turn as one block, its
   `<system-reminder>` context and then the words in `<user_query>`, in
@@ -470,9 +574,20 @@ further (`State.Since`), unless a range is picked.
   `TestSideCallOffThatThinksIsRemembered`,
   `TestSideCallOffRefusedIsRemembered`,
   `TestSideCallChatNoneRefusedIsRemembered`, `TestSideCallWaitIsBounded`).
+  The nightly tidy's requests name how large a reply their memories need
+  (`memdistill.ReplyRoom`, under Dreaming), and every try but the last
+  one, thinking off after a picked level, has at least that
+  (`gateway.WithSideRoom`), held to the model's known output (`SideRoom`)
+  and with as much longer to answer (`sideWaitFor`, 281s for 19200). A
+  provider that turns the larger limit away with no figure is asked at
+  the usual one (`SideRoomRefused`), and a model that spent it at a
+  picked level and then answered with thinking off isn't given it at a
+  picked level again in that process (`SideRoomSpent`,
+  `TestTidyRoomSpentAtALevelIsRemembered`). The other calls ask what they
+  did.
   An artifact page's sample (`WithSideEffort`) keeps its room on every
   API, as it has no second try; Image recognition and the searcher keep
-  their own levels (`visionEffort`, `searchEffort`).
+  their own levels (`askVisionWith`, `searchEffort`).
 - Each proposal is saved as an inferred candidate (To review) with its
   conversation as the source and the quote it rests on; at most 5 per
   conversation. A proposal whose quote isn't in what the user wrote
@@ -592,7 +707,8 @@ off until switched on under Memory → Tidy up every night.
 
 - Due once a day from 03:00 local (`DreamHour`), never before the first
   03:00 after it was switched on (`Dreams`, `TestDreamsOnceANight`). `Keep`
-  runs it after the hourly distill run; Tidy now runs it at once. It
+  runs it after the hourly distill run, reading conversations on or off
+  (`TestKeepTidiesWithReadingOff`); Tidy now runs it at once. It
   shares distillation's model, run lock and `distill.json`.
 - What is sent: the code finds what may say the same thing and the
   model judges only that (#8815, ApocalypseYun). Before, each scope went
@@ -666,8 +782,36 @@ off until switched on under Memory → Tidy up every night.
   it keeps claude-mem's dates, so it would be archived unseen. Undo keeps
   a merged memory whose member was removed since: it is all that is left
   of it (`TestUntidyKeepsAMergeWhoseMemberWasPruned`).
-- A failed request changes nothing and is kept to show
-  (`TestDreamFailureChangesNothing`).
+- The reply limit follows the memories shown, 160 tokens each
+  (`replyPerNote`): 19200 for 120. Thinking is spent comparing them and
+  counts against it. 120 took gzoldou's MiniMax-M3.1-Flash 15447 tokens at
+  `low`, 129 a memory, 14869 of them thinking (#10705), so at 4096, then
+  8192, every request was cut and no tidy ever finished
+  (`TestTidyOfManyNotesIsAskedOnce`). It isn't the model's maximum:
+  glm-5.4 and others think until they are stopped (#8874), and spend all of
+  whatever they are given (`TestTidyThatNeverAnswersIsBounded`). Fewer
+  memories a request would need less, but more requests of the 20 a night,
+  and nobody has measured that the thinking shrinks with them. That one
+  measurement is all the figure stands on. Around it, not measured: a tidy
+  of few memories has 8192 (`leastReply`), and memories longer than those
+  were (400 bytes each, `usualNote`) count by their text, so fewer go in a
+  request and none has more than 19200
+  (`TestDreamReplyRoomFollowsTheNotes`).
+- A request cut with nothing said, or out of time (`Cut`), is left for the
+  next night and the rest go on; what they answered stands
+  (`TestDreamCutLeavesTheRest`). A second one ends the night's asking. When
+  nothing was answered, the error is kept to show and the nightly tidy is
+  left for a night, then 2, 4 and 7 while it ends so again
+  (`State.DreamCut`, in distill.json;
+  `TestDreamCutIsLeftLongerEachTime`): before, it was asked again every
+  hour, and cut every hour. It starts again from a night with another
+  model or level, when over half of the memories it would show are others,
+  or after Tidy now (`TestDreamCutStartsAgain`). The page then says the
+  model ran out of room or time, in place of the error (`DreamSpent`).
+- A request that fails any other way (a 429, an outage) changes nothing,
+  is kept to show and is tried on the next hourly tick
+  (`TestDreamFailureChangesNothing`). It doesn't make the wait after a cut
+  one longer (`TestDreamFailureDoesNotLengthenTheWait`).
 - What the last tidy did is kept in `distill.json` (`changes`). Undo puts
   it back once (`Untidy`), leaving what the user changed since: a memory
   they brought back or archived, or a merged one they edited

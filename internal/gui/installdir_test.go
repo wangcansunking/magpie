@@ -4,16 +4,18 @@ package gui
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/update"
 )
 
 // TestInstallWordsEveryLanguage: each language the dialog speaks has every
 // word, with the folder (and the error) where the English has them.
 func TestInstallWordsEveryLanguage(t *testing.T) {
-	for _, lang := range []string{"en", "zh", "zh-TW", "ja", "de"} {
+	for _, lang := range []string{"en", "zh", "zh-TW", "ja", "de", "ko"} {
 		w, ok := installText[lang]
 		if !ok {
 			t.Fatalf("%s: no words", lang)
@@ -30,6 +32,7 @@ func TestInstallWordsEveryLanguage(t *testing.T) {
 		}{
 			{update.ErrNeedsAdmin, []string{dir}},
 			{update.ErrDownloadFolder, []string{dir}},
+			{fmt.Errorf("%s: %w", dir, appdir.ErrOthersFolder), []string{dir}},
 			{errors.New("disk full"), []string{dir, "disk full"}},
 		} {
 			got := w.refusal(dir, c.err)

@@ -89,8 +89,12 @@ func gitRepoIn(t *testing.T, format string, files map[string]string) (string, fu
 	old := gitPath
 	gitPath = func() string { return git }
 	t.Cleanup(func() { gitPath = old })
+	// NOSYSTEM isn't enough for "no credential helper": Apple's git reads
+	// osxkeychain from a file of its own too, and an empty one drops it
+	cfg := filepath.Join(t.TempDir(), "gitconfig")
+	write(t, cfg, "[credential]\n\thelper =\n")
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	t.Setenv("GIT_CONFIG_GLOBAL", cfg)
 	root := t.TempDir()
 	bare, work := filepath.Join(root, "skills.git"), filepath.Join(root, "work")
 	run := func(dir string, args ...string) {
@@ -253,7 +257,7 @@ func TestInstallFromSHA256GitRepo(t *testing.T) {
 			t.Fatalf("gitRemoteHead pinned to %s: %q %v", ref, head, err)
 		}
 	}
-	dir, err := fetchGit(context.Background(), Source{Kind: "git", Repo: addr, Ref: installedAt})
+	dir, err := fetchGit(context.Background(), Source{Kind: "git", Repo: addr, Ref: installedAt}, gitKeep{})
 	if err != nil {
 		t.Fatal(err)
 	}

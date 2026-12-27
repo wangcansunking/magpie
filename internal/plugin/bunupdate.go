@@ -48,8 +48,9 @@ type bunState struct {
 // moved from Debian to Alpine, or back) never runs the other one's build,
 // nor takes its state, whose Bad may list versions only the wrong build
 // failed (#1877). Everywhere else they stay in bun itself, where a Bun
-// downloaded before is. bun is appdir.Runtime's: on an installed Linux in
-// magpie's config folder, out of the cache a cleaner empties (#8376).
+// downloaded before is. bun is appdir.Runtime's: on an installed Linux or
+// macOS in magpie's config folder, out of the cache that gets emptied
+// (#8376, #11615).
 func bunRoot() string {
 	root := appdir.Runtime("bun")
 	if t, err := bunTarget(); err == nil && strings.Contains(t, "-musl") {
@@ -304,8 +305,11 @@ func pruneBuns(s bunState) {
 }
 
 // KeepBunUpdated looks for a newer Bun a little after magpie starts, then
-// every bunEvery, while there are plugins to run on it.
+// every bunEvery, while there are plugins to run on it. One this magpie
+// has outgrown is replaced at once: until it is, no page's service runs,
+// and what asks HasBun first leaves the plugins alone.
 func KeepBunUpdated(ctx context.Context) {
+	replaceOutgrownBun(ctx)
 	t := time.NewTimer(2 * time.Minute)
 	defer t.Stop()
 	for {
@@ -314,6 +318,7 @@ func KeepBunUpdated(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		replaceOutgrownBun(ctx) // again, when the first download failed
 		if len(Load().Plugins) > 0 && HasBun() {
 			// no bound on the whole: a slow download still moving
 			// finishes, and one that stops sending is ended by
@@ -324,4 +329,14 @@ func KeepBunUpdated(ctx context.Context) {
 		}
 		t.Reset(bunEvery)
 	}
+}
+
+// replaceOutgrownBun downloads BunVersion when there are plugins to run
+// and only Buns older than it here (bunOutgrown).
+func replaceOutgrownBun(ctx context.Context) {
+	if len(Load().Plugins) == 0 || !bunOutgrown() {
+		return
+	}
+	// run logs how the download went
+	_, _ = Bun(ctx)
 }

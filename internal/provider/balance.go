@@ -68,6 +68,10 @@ func balanceSourceOf(p Provider) (balanceSource, bool) {
 	hosts := []string{hostOf(p.Chat), hostOf(p.Responses), hostOf(p.Anthropic)}
 	for _, h := range hosts {
 		switch h {
+		case "api.minimaxi.com", "api.minimax.cn":
+			if miniMaxChinaWalletKey(h, p.Key) {
+				return balanceSource{"https://api.minimax.cn/account/query_balance", readMiniMaxBalance, "", nil, nil, nil}, true
+			}
 		case "api.deepseek.com":
 			return balanceSource{"https://api.deepseek.com/user/balance", readDeepSeek, "", nil, readDeepSeekSplit, nil}, true
 		case "api.moonshot.cn":
@@ -77,7 +81,7 @@ func balanceSourceOf(p Provider) (balanceSource, bool) {
 		case "openrouter.ai":
 			return balanceSource{openRouterCredits, readOpenRouter, "", nil, readOpenRouterSplit, nil}, true
 		case "ai-gateway.vercel.sh":
-			return balanceSource{"https://ai-gateway.vercel.sh/v1/credits", readVercelCredits, "", nil, readVercelSplit, nil}, true
+			return balanceSource{vercelCreditsURL, readVercelCredits, "", vercelScoped, nil, nil}, true
 		case "api.siliconflow.cn":
 			return balanceSource{"https://api.siliconflow.cn/v1/user/info", readSiliconFlow("¥"), "", siliconFlowGone("https://cloud.siliconflow.cn", " (余额充值 → 代金券)"), nil, nil}, true
 		case "api.siliconflow.com":
@@ -89,7 +93,9 @@ func balanceSourceOf(p Provider) (balanceSource, bool) {
 		case "api.commandcode.ai":
 			return balanceSource{"https://api.commandcode.ai/alpha/billing/credits", readCommandCode, "", nil, nil, cmdKeyBalance}, true
 		case "api-inference.modelscope.cn":
-			return balanceSource{modelScopeBalanceURL, readModelScope, "", nil, nil, nil}, true
+			return balanceSource{modelScopeBalanceURL, readModelScope("魔粒"), "", nil, nil, nil}, true
+		case "api-inference.modelscope.ai":
+			return balanceSource{modelScopeGlobalBalanceURL, readModelScope("Magicubes"), "", nil, nil, nil}, true
 		case "ollama.com":
 			// the credits bought past the plan's allowance (#1888)
 			return balanceSource{ollamaBalanceURL, readOllamaCredits, "", nil, nil, nil}, true
@@ -130,8 +136,9 @@ func balancePathOf(p Provider) string {
 		return "$data.balance"
 	case path == sub2APIKeyUsage:
 		// a sub2api panel's query for a key, asked with the key alone:
-		// what is left, in dollars, whether the wallet's, the key's own
-		// quota or its plan's
+		// what is left, in dollars, the wallet's or the key's own quota;
+		// a subscription plan's "remaining" is no balance, and its
+		// windows are read instead (readSub2APIPlan)
 		return "$remaining"
 	case strings.HasSuffix(path, creditGrants):
 		// OpenAI's old credit query, which relays still answer: dollars
@@ -165,29 +172,80 @@ const (
 // GetTokenUsage), in the same units.
 const newAPIUserQuotaPath = "$data.user_quota.total_available / 500000"
 
+// newAPIUserSumPath is the account's quota with its plan's beside it,
+// where a relay tells both to the key: CoreCode's user_quota carries
+// subscription_available, what its plan has left, beside total_available,
+// the wallet, and its dashboard's 余额 is the two together, as is the
+// balance.path its "添加到 Magpie" gives (HuAustin, #9603). new-api itself
+// sends no such field (controller/token.go's GetTokenUsage tells
+// total_available and total_used), so a relay that doesn't is read as
+// before. It is written as the relay writes it, a "$" before each path,
+// since the editor's "Found by magpie" line and Use and `magpie provider`
+// show it, and one copied from there to another relay should read as that
+// relay's own snippet does.
+const newAPIUserSumPath = "($data.user_quota.total_available + $data.user_quota.subscription_available) / 500000"
+
+// newAPIUserSubPath is the plan's alone, where the reply tells no wallet.
+const newAPIUserSubPath = "$data.user_quota.subscription_available / 500000"
+
 // newAPIKeyField is the field of new-api's key query read for the reply
 // b, and whether it is the account's. A key with a quota of its own is
 // told what is left of it (data.total_available). An unlimited key has
 // none to tell: new-api keeps counting its remain_quota down past 0 and
 // never holds it there (model/token.go), so it was shown as a balance of
 // $0 or less. The account's is read in its place when the relay tells it
-// (data.user_quota), else the key is said to tell no balance.
+// (data.user_quota), with its plan's added where the relay tells that too
+// (newAPIUserSumPath), else the key is said to tell no balance. A field
+// that is null, or a string that is no number, counts as not told.
 func newAPIKeyField(b []byte) (string, bool, error) {
 	var r struct {
 		Data struct {
 			Unlimited bool `json:"unlimited_quota"`
 			UserQuota *struct {
-				Available *float64 `json:"total_available"`
+				Available    any `json:"total_available"`
+				Subscription any `json:"subscription_available"`
 			} `json:"user_quota"`
 		} `json:"data"`
 	}
 	if json.Unmarshal(b, &r) != nil || !r.Data.Unlimited {
 		return newAPIKeyPath, false, nil
 	}
-	if r.Data.UserQuota != nil && r.Data.UserQuota.Available != nil {
-		return newAPIUserQuotaPath, true, nil
+	if q := r.Data.UserQuota; q != nil {
+		_, wallet := number(q.Available)
+		_, plan := number(q.Subscription)
+		switch {
+		case wallet && plan:
+			return newAPIUserSumPath, true, nil
+		case wallet:
+			return newAPIUserQuotaPath, true, nil
+		case plan:
+			return newAPIUserSubPath, true, nil
+		}
 	}
 	return "", false, errNewAPIUnlimitedKey
+}
+
+// newAPIFieldsRead is the field newAPIKeyField chose at a key's last read
+// of new-api's key query, by the query and the key (hashed), so what the
+// editor and `magpie provider` name as the field is the one the amount was
+// read from (#9603: they said data.total_available, the key's own -$4.28,
+// while the account's was shown, and the editor's Use put that in).
+var newAPIFieldsRead sync.Map
+
+func newAPIFieldKey(p Provider) string {
+	return keyTag("field", strings.TrimSpace(p.BalanceURL)+" "+p.Key)
+}
+
+// balanceFieldRead is field, or the field last read in its place for p's
+// new-api key query with no field of the user's.
+func balanceFieldRead(p Provider, field string) string {
+	if strings.TrimSpace(p.BalancePath) != "" || balanceURLPath(p.BalanceURL) != newAPIKeyUsage {
+		return field
+	}
+	if f, ok := newAPIFieldsRead.Load(newAPIFieldKey(p)); ok {
+		return f.(string)
+	}
+	return field
 }
 
 // errNewAPIUnlimitedKey is an unlimited new-api key whose relay keeps the
@@ -249,7 +307,7 @@ func BalanceQuery(p Provider) (balanceURL, field string) {
 	if u := probedBalanceURL(p); u != "" {
 		// a relay added by hand, its query found (balance_probe.go)
 		p.BalanceURL = u
-		return u, balancePathOf(p)
+		return u, balanceFieldRead(p, balancePathOf(p))
 	}
 	return p.BalanceURL, p.BalancePath
 }
@@ -353,13 +411,11 @@ func currencySign(code string) string {
 func number(v any) (float64, bool) {
 	switch x := v.(type) {
 	case float64:
-		return x, true
+		return x, isAmount(x)
 	case string:
-		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		return f, err == nil
+		return parseAmount(x)
 	case json.Number:
-		f, err := x.Float64()
-		return f, err == nil
+		return parseAmount(x.String())
 	}
 	return 0, false
 }
@@ -468,9 +524,6 @@ const (
 	// SplitGrants is a part the vendor's API doesn't tell: OpenRouter's
 	// grants (readOpenRouterSplit), with no amount and why as its Error
 	SplitGrants = "Grants not included"
-	// SplitTokenPass is Vercel's Token Pass credit, spent before the
-	// balance and not in it (readVercelSplit): a product's name, as is
-	SplitTokenPass = "Token Pass"
 )
 
 // SplitWords is a balance's split on one line, in English, for the TUI
@@ -498,7 +551,8 @@ func SplitWords(split []BalancePart) string {
 // provider's balance beside the quota group read from it; Copilot's
 // premium requests): a window's Limit less its Amount, or a wallet
 // window's Balance, at the balance's decimals and in its currency when
-// both name one. The TUI leaves such a balance out, as the GUI does
+// both name one; never a window told Apart. The TUI leaves such a
+// balance out, as the GUI does
 // (balanceRepeated, plugins/usage/page.js); routing reads it as before.
 func BalanceRepeated(q SubscriptionQuota) bool {
 	m := balanceFigure.FindStringSubmatch(q.Balance)
@@ -512,6 +566,9 @@ func BalanceRepeated(q SubscriptionQuota) bool {
 	near := 0.5/math.Pow(10, float64(len(m[3]))) + 1e-9
 	cur := map[string]string{"$": "USD", "¥": "CNY", "€": "EUR", "£": "GBP"}[strings.TrimSpace(m[1]+m[4])]
 	for _, w := range q.Windows {
+		if w.Apart {
+			continue // other money in the same currency (Token Pass)
+		}
 		left := math.NaN()
 		if w.Balance != nil {
 			left = *w.Balance
@@ -554,6 +611,30 @@ func readDeepSeekSplit(b []byte) []BalancePart {
 		out = append(out, BalancePart{Label: SplitGranted, Text: money(sign, a.granted)}, BalancePart{Label: SplitTopUp, Text: money(sign, a.topped)})
 	}
 	return out
+}
+
+func readMiniMaxBalance(b []byte) (string, error) {
+	var r struct {
+		Base struct {
+			Code *int   `json:"status_code"`
+			Msg  string `json:"status_msg"`
+		} `json:"base_resp"`
+		Available any `json:"available_amount"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return "", err
+	}
+	if r.Base.Code == nil {
+		return "", errors.New("no MiniMax balance status in the reply")
+	}
+	if *r.Base.Code != 0 {
+		return "", fmt.Errorf("MiniMax balance status %d: %s", *r.Base.Code, r.Base.Msg)
+	}
+	v, ok := number(r.Available)
+	if !ok {
+		return "", errors.New("no balance in the reply")
+	}
+	return money("¥", v), nil
 }
 
 // readMoonshot: {"code":0,"data":{"available_balance":49.58,…},"status":true}
@@ -653,17 +734,54 @@ func readOpenRouterFreeDaily(b []byte, now time.Time) (QuotaWindow, bool) {
 }
 
 // vercelCredits is Vercel AI Gateway's /v1/credits, asked with the key as
-// Bearer (vercel.com/docs/ai-gateway/sdks-and-apis/rest-api, Credits;
-// leon38998 on Discord): {"balance":"95.50","token_pass":{"remaining":
-// "12.34","resets_at":"2026-12-01T00:00:00.000Z"},"total_used":"4.50"},
+// Bearer (vercel.com/docs/ai-gateway/sdks-and-apis/rest-api, "Check
+// credit balance", as of 2026-12-17; leon38998 on Discord):
+//
+//	{"balance":"95.50","token_pass":{"remaining":"12.34",
+//	 "resets_at":"2026-12-01T00:00:00.000Z","window":{"limit":"4.00",
+//	 "used":"1.25","started_at":"2026-11-15T12:00:00.000Z",
+//	 "resets_at":"2026-11-15T17:00:00.000Z"}},"total_used":"4.50"}
+//
 // its amounts in US dollars and as strings. balance is what is left of
-// the team's AI Gateway credits, Token Pass credit not in it; token_pass
-// is null with no pass, and its remaining null when Vercel can't read it.
+// the team's AI Gateway credits, Token Pass credit not in it. token_pass
+// is null with no pass; its remaining is the month's credit left, null
+// when Vercel can't read it, and resets_at when that credit starts again.
+// window is the pass's fixed 5-hour window: limit the most one window
+// spends (20% of the month's grant), used what this one has, "0" with
+// none running, when started_at and resets_at are null. It is null on
+// Token Pass Plus, which has no 5-hour windows, and on a pass with no
+// window limit.
 type vercelCredits struct {
 	Balance   any `json:"balance"`
 	TokenPass *struct {
-		Remaining any `json:"remaining"`
+		Remaining any           `json:"remaining"`
+		ResetsAt  *string       `json:"resets_at"`
+		Window    *vercelWindow `json:"window"`
 	} `json:"token_pass"`
+}
+
+// vercelWindow is Token Pass's 5-hour window in /v1/credits' reply.
+type vercelWindow struct {
+	Limit     any     `json:"limit"`
+	Used      any     `json:"used"`
+	StartedAt *string `json:"started_at"`
+	ResetsAt  *string `json:"resets_at"`
+}
+
+// vercelScoped is Vercel AI Gateway refusing /v1/credits with a 403: a
+// key scoped to Token Pass, which "can only be used with Token Pass
+// models. Requests to any other model or endpoint fail with a 403"
+// (vercel.com/docs/ai-gateway/token-pass, Scoped API keys). The key isn't
+// told the team's credits, so it has no card (errNoBalance), as a key
+// with no balance to ask has none; before, its card said "403 Forbidden"
+// and the reply, for a key that serves the pass's models as it should
+// (justacati on X). A key refused for itself (401) is still said as it
+// came.
+func vercelScoped(status int, _ []byte) error {
+	if status == http.StatusForbidden {
+		return errNoBalance
+	}
+	return nil
 }
 
 // readVercelCredits is the team's AI Gateway credits left, in dollars. A
@@ -680,12 +798,25 @@ func readVercelCredits(b []byte) (string, error) {
 	return money("$", v), nil
 }
 
-// readVercelSplit is the Token Pass credit left beside the balance, which
-// leaves it out: Vercel spends the pass first and the credits after it
-// (vercel.com/docs/ai-gateway/token-pass: when the pass's credit runs
-// out, requests "fall back to your AI Gateway credits"). No pass, or a
-// remaining Vercel couldn't read, adds nothing.
-func readVercelSplit(b []byte) []BalancePart {
+// Token Pass's windows on a Vercel key's card: its 5 hours and its month.
+const (
+	vercelPassWindow = "Token Pass · 5 hours"
+	vercelPassMonth  = "Token Pass · Month"
+)
+
+// readVercelPass is the team's Token Pass as windows beside its AI
+// Gateway credits (tmr11235 on X): the 5-hour window's dollars spent of
+// its limit, with when it ends, and the month's spent of its grant
+// (vercelPassGrant), with when it starts again; a month whose grant isn't
+// known (no window, numbers that don't add up) is what it has left
+// alone. Both are Aside, since a standard key spends the credits
+// once either is used up (vercel.com/docs/ai-gateway/token-pass, "Use AI
+// Gateway credits after limits"), and Apart, their dollars being the
+// pass's and not the balance's. No pass adds nothing; a figure Vercel
+// can't read (a null remaining, a window with no limit) leaves its window
+// out, never a zero. A 5-hour window not running yet is told at 0 spent,
+// with no end: it starts at the next request.
+func readVercelPass(b []byte, now time.Time) []QuotaWindow {
 	if _, err := readVercelCredits(b); err != nil {
 		return nil
 	}
@@ -693,12 +824,97 @@ func readVercelSplit(b []byte) []BalancePart {
 	if json.Unmarshal(b, &r) != nil || r.TokenPass == nil {
 		return nil
 	}
-	v, ok := number(r.TokenPass.Remaining)
-	if !ok || math.IsInf(v, 0) || math.IsNaN(v) {
-		return nil
+	finite := func(x any) (float64, bool) {
+		v, ok := number(x)
+		return v, ok && !math.IsInf(v, 0) && !math.IsNaN(v)
 	}
-	return []BalancePart{{Label: SplitTokenPass, Text: money("$", v)}}
+	when := func(s *string) *time.Time {
+		if s == nil {
+			return nil
+		}
+		t, err := time.Parse(time.RFC3339Nano, *s)
+		if err != nil {
+			return nil
+		}
+		return &t
+	}
+	var ws []QuotaWindow
+	if w := r.TokenPass.Window; w != nil {
+		limit, okL := finite(w.Limit)
+		used, okU := finite(w.Used)
+		if okL && okU && limit > 0 {
+			used = max(0, used)
+			q := QuotaWindow{Name: vercelPassWindow, Span: vercelPassSpan, Amount: math.Round(used*100) / 100, Limit: limit, Unit: "USD",
+				Used: min(100, used/limit*100), Aside: true, Apart: true}
+			if end := when(w.ResetsAt); end != nil && end.After(now) {
+				q.ResetsAt = end
+				q.StartsAt = when(w.StartedAt)
+			} else if end != nil {
+				// read after it ended: a new one starts at the next request
+				q.Amount, q.Used = 0, 0
+			}
+			ws = append(ws, q)
+		}
+	}
+	if left, ok := finite(r.TokenPass.Remaining); ok {
+		left = math.Round(max(0, left)*100) / 100
+		q := QuotaWindow{Name: vercelPassMonth, Unit: "USD", Aside: true, Apart: true}
+		if grant, ok := vercelPassGrant(r.TokenPass.Window, left, now, finite, when); ok {
+			// spent of the month's grant, drawn as the 5 hours are
+			// (justacati on X)
+			q.Amount, q.Limit = math.Round((grant-left)*100)/100, grant
+			q.Used = min(100, q.Amount/grant*100)
+		} else {
+			q.Balance = &left
+		}
+		if end := when(r.TokenPass.ResetsAt); end != nil && end.After(now) {
+			q.ResetsAt = end
+		}
+		ws = append(ws, q)
+	}
+	return ws
 }
+
+// vercelPassGrant is the month's Token Pass grant, in dollars, from the
+// 5-hour window's limit: /v1/credits tells no total, but documents the
+// window's limit as "Maximum allowance available in one 5-hour window
+// (20% of the monthly grant)" (vercel.com/docs/ai-gateway/sdks-and-apis/
+// rest-api, "Check credit balance"), so the grant is five of it. Not
+// known (false), and the month told by what is left alone, when there is
+// no window (Token Pass Plus has none, nor a legacy plan), its limit isn't
+// a positive number, or the parts don't add up: more left than the grant,
+// or the running window's spending more than the month has spent.
+func vercelPassGrant(w *vercelWindow, left float64, now time.Time, finite func(any) (float64, bool), when func(*string) *time.Time) (float64, bool) {
+	if w == nil {
+		return 0, false
+	}
+	limit, ok := finite(w.Limit)
+	if !ok || limit <= 0 {
+		return 0, false
+	}
+	grant := math.Round(limit*vercelPassWindows*100) / 100
+	const cent = 0.005 // the reply's figures are to the cent
+	if left > grant+cent {
+		return 0, false
+	}
+	if end := when(w.ResetsAt); end != nil && end.After(now) {
+		used, ok := finite(w.Used)
+		if !ok || used > grant-left+cent {
+			return 0, false
+		}
+	}
+	return grant, true
+}
+
+// vercelPassWindows is how many 5-hour windows' limits make Token Pass's
+// month: each is 20% of the monthly grant (vercel.com/docs/ai-gateway/
+// sdks-and-apis/rest-api; "capped at 20% of your monthly allowance",
+// vercel.com/docs/ai-gateway/token-pass).
+const vercelPassWindows = 5
+
+// vercelPassSpan is Token Pass's fixed window, from its first request
+// (vercel.com/docs/ai-gateway/token-pass/billing).
+const vercelPassSpan = 5 * time.Hour
 
 // openRouterNoGrants is why an OpenRouter balance leaves its grants out.
 const openRouterNoGrants = "OpenRouter's API doesn't report grants, so this is the credits purchased less what was used"
@@ -900,25 +1116,34 @@ func readStepFun(sign string) func([]byte) (string, error) {
 // OpenAPI, so what is spent a day is the card's own trend.
 const modelScopeBalanceURL = "https://modelscope.cn/openapi/v1/magicubes/balance"
 
+// modelScopeGlobalBalanceURL is ModelScope Global's, in Magicubes: its
+// OpenAPI (modelscope.ai/.well-known/openapi.json, servers
+// https://modelscope.ai/openapi/v1) has the same GET /magicubes/balance,
+// asked with a modelscope.ai token.
+const modelScopeGlobalBalanceURL = "https://modelscope.ai/openapi/v1/magicubes/balance"
+
 // readModelScope: {"success":true,"data":{"total_balance":1500,
-// "available_balance":1300,"frozen_amount":200},"request_id":"…"}, in 魔粒.
-// What can be spent is available_balance: the total holds what running
-// tasks have frozen. A refusal ({"success":false,"message":…}) is told
-// by balanceRefusal before this.
-func readModelScope(b []byte) (string, error) {
-	var r struct {
-		Data struct {
-			Available any `json:"available_balance"`
-		} `json:"data"`
+// "available_balance":1300,"frozen_amount":200},"request_id":"…"}, in
+// unit (魔粒 in China, Magicubes on the global site). What can be spent is
+// available_balance: the total holds what running tasks have frozen. A
+// refusal ({"success":false,"message":…}) is told by balanceRefusal
+// before this.
+func readModelScope(unit string) func([]byte) (string, error) {
+	return func(b []byte) (string, error) {
+		var r struct {
+			Data struct {
+				Available any `json:"available_balance"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(b, &r); err != nil {
+			return "", err
+		}
+		v, ok := number(r.Data.Available)
+		if !ok {
+			return "", errors.New("no balance in the reply")
+		}
+		return strconv.FormatFloat(v, 'f', -1, 64) + " " + unit, nil
 	}
-	if err := json.Unmarshal(b, &r); err != nil {
-		return "", err
-	}
-	v, ok := number(r.Data.Available)
-	if !ok {
-		return "", errors.New("no balance in the reply")
-	}
-	return strconv.FormatFloat(v, 'f', -1, 64) + " 魔粒", nil
 }
 
 // readAiHubMix: {"object":"list","total_usage":12.5}, what is left on the
@@ -983,7 +1208,7 @@ func cmdKeyBalance(ctx context.Context, key string, b []byte) (string, error) {
 		return "", err
 	}
 	if monthly, ok := number(c.Credits.Monthly); ok && monthly > 0 && c.Credits.PlanID == "" {
-		id, _, known := cmdKeyPlan(ctx, key)
+		id, _, _, known := cmdKeyPlan(ctx, key)
 		if !known {
 			return "", errCmdPlanUnread
 		}
@@ -1166,8 +1391,11 @@ func readBalanceOne(b []byte, path string) (string, *float64, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if math.IsInf(n, 0) || math.IsNaN(n) {
+	if !isAmount(n) {
 		return "", nil, fmt.Errorf("the balance path divides by nothing")
+	}
+	if sign == "" && e.dollar {
+		sign = "$"
 	}
 	return balanceAmount(sign, n, percent), balanceShare(n, percent), nil
 }
@@ -1208,8 +1436,11 @@ func readBalanceNumber(b []byte, path string) (n float64, sign string, percent b
 	if n, err = e.number(); err != nil {
 		return 0, sign, percent, err
 	}
-	if math.IsInf(n, 0) || math.IsNaN(n) {
+	if !isAmount(n) {
 		return 0, sign, percent, fmt.Errorf("%q divides by nothing", path)
+	}
+	if sign == "" && e.dollar {
+		sign = "$"
 	}
 	return n, sign, percent, nil
 }
@@ -1323,6 +1554,11 @@ type balanceExpr struct {
 	src   string
 	i     int
 	reply any
+	// dollar: a path in the sum was written with "$" before it, as
+	// "($data.a + $data.b) / 500000", the form a relay hands out for a sum
+	// (CoreCode's "添加到 Magpie", #9603): the path is read without it, and
+	// the amount gets the sign, as "$data.a / 500000" does
+	dollar bool
 }
 
 // balanceVal is a number, or several (many) when a path went through a
@@ -1525,6 +1761,9 @@ func (e *balanceExpr) unary() (balanceVal, error) {
 	}
 	path := e.src[e.i:j]
 	e.i = j
+	if rest, ok := strings.CutPrefix(path, "$"); ok && rest != "" {
+		path, e.dollar = rest, true
+	}
 	if f, ok := balanceFuncs[path]; ok && e.i < len(e.src) && e.src[e.i] == '(' {
 		e.i++
 		v, err := e.closed(e.sum())
@@ -1808,8 +2047,9 @@ func balanceWithAll(ctx context.Context, p Provider) (amount string, split []Bal
 		// balance to ask, as with no Balance URL
 		return "", nil, false, nil, nil
 	}
-	// a quota group is its own window, not what the key has left
-	ws = slices.DeleteFunc(ws, func(w QuotaWindow) bool { return w.Group })
+	// a quota group is its own window, not what the key has left, and
+	// a plan with no limit (a sub2api one's) has no amount left
+	ws = slices.DeleteFunc(ws, func(w QuotaWindow) bool { return w.Group || w.Unlimited })
 	if err == nil && amount == "" && len(ws) > 0 {
 		left := ws[0].Limit - ws[0].Amount
 		for _, w := range ws[1:] {
@@ -1827,11 +2067,19 @@ func balanceWithAll(ctx context.Context, p Provider) (amount string, split []Bal
 // limits, readSub2APIKeyLimits), and whether what it tells is the
 // account's, the same to each of its keys (wide, balanceAccountWide).
 func balanceRead(ctx context.Context, p Provider) (amount string, parts, split []BalancePart, ws []QuotaWindow, wide, ok bool, err error) {
+	return balanceReadSeen(ctx, p, nil)
+}
+
+// balanceReadSeen is balanceRead, telling seen (when not nil) what was
+// asked and told: a card's plan (KeyBalances).
+func balanceReadSeen(ctx context.Context, p Provider, seen *balanceSeen) (amount string, parts, split []BalancePart, ws []QuotaWindow, wide, ok bool, err error) {
 	if !hasQuotaGroups(p) {
-		return balanceReadMain(ctx, p, nil)
+		return balanceReadMain(ctx, p, seen)
 	}
-	var seen balanceSeen
-	amount, parts, split, ws, wide, ok, err = balanceReadMain(ctx, p, &seen)
+	if seen == nil {
+		seen = &balanceSeen{}
+	}
+	amount, parts, split, ws, wide, ok, err = balanceReadMain(ctx, p, seen)
 	if err != nil && !errors.Is(err, errNoBalance) {
 		// the query failing says nothing of what its groups hold
 		return amount, parts, split, ws, wide, ok, err
@@ -1840,7 +2088,7 @@ func balanceRead(ctx context.Context, p Provider) (amount string, parts, split [
 		// no balance here, still the groups the user named
 		amount, parts, split, ws, wide, err = "", nil, nil, nil, false, nil
 	}
-	gs, err := readQuotaGroups(ctx, p, seen)
+	gs, err := readQuotaGroups(ctx, p, *seen)
 	if err != nil {
 		return "", nil, nil, nil, false, true, err
 	}
@@ -1854,6 +2102,12 @@ type balanceSeen struct {
 	src  balanceSource
 	body []byte
 	set  bool
+	// plan is a sub2api key's subscription plan, when its reply told
+	// one (readSub2APIPlan), for its card's plan and end
+	plan *sub2APIPlan
+	// account is whose the balance is, hashed, when that was told apart
+	// from the balance (fireworksBalance)
+	account string
 }
 
 // balanceReadMain is balanceRead without the quota groups, telling seen
@@ -1865,6 +2119,14 @@ func balanceReadMain(ctx context.Context, p Provider, seen *balanceSeen) (amount
 	// id typed as a header's name among them (userIDHeader)
 	p.Headers = userIDHeader(p.Headers)
 	src, ok := balanceSourceOf(p)
+	if !ok && fireworksBalanceKey(p) {
+		// asked in several steps, its plan first (fireworks_plan.go)
+		left, whose, err := fireworksBalance(ctx, p)
+		if seen != nil {
+			seen.account = whose
+		}
+		return left, nil, nil, nil, err == nil, !errors.Is(err, errNoBalance), err
+	}
 	if !ok && probesBalance(p) {
 		// a relay added by hand: its balance where relays tell it, or
 		// no card (balance_probe.go)
@@ -1914,14 +2176,31 @@ func balanceReadMain(ctx context.Context, p Provider, seen *balanceSeen) (amount
 	if p.BalanceURL != "" {
 		if sub2APIKeyLimits(p) {
 			ws, _ = readSub2APIKeyLimits(b)
+			if plan, isPlan, err := readSub2APIPlan(b, time.Now()); isPlan {
+				// a key on a subscription plan: the plan's windows are
+				// what it has left, and its "remaining" no balance; a
+				// field the user wrote is read beside them
+				if seen != nil {
+					seen.plan = &plan
+				}
+				if sub2APIPlanField(p.BalancePath) {
+					if err != nil {
+						return "", nil, nil, nil, false, true, err
+					}
+					return "", nil, nil, plan.ws, balanceAccountWide(p, src, b), true, nil
+				}
+				ws = plan.ws
+			}
 		}
 		path, ownWide := balancePathOf(p), false
 		if strings.TrimSpace(p.BalancePath) == "" && balanceURLPath(p.BalanceURL) == newAPIKeyUsage {
 			// new-api's key query, as the key is: its own quota, or the
 			// account's where the key has none of its own
 			if path, ownWide, err = newAPIKeyField(b); err != nil {
+				newAPIFieldsRead.Delete(newAPIFieldKey(p))
 				return "", nil, nil, nil, false, true, err
 			}
+			newAPIFieldsRead.Store(newAPIFieldKey(p), path)
 		}
 		// the field the user wrote: its amounts each apart, as well
 		if parts, err = readBalanceParts(b, path); err != nil {
@@ -1943,16 +2222,20 @@ func balanceReadMain(ctx context.Context, p Provider, seen *balanceSeen) (amount
 		split = src.split(b)
 	}
 	if err == nil {
-		ws = balanceWindowsOf(ctx, p, src)
+		ws = balanceWindowsOf(ctx, p, src, b)
 	}
 	return amount, nil, split, ws, balanceAccountWide(p, src, b), true, err
 }
 
-// balanceWindowsOf is what a vendor's balance query leaves to another of
-// its reads, told as windows beside the balance once the balance was
-// read: OpenRouter's free models' requests a day. Nothing when that read
-// fails: the balance stands, and the window is unknown, never zero.
-func balanceWindowsOf(ctx context.Context, p Provider, src balanceSource) []QuotaWindow {
+// balanceWindowsOf is what a vendor's balance query tells as windows
+// beside the balance once the balance was read: Vercel's Token Pass from
+// the same reply b, and OpenRouter's free models' requests a day from
+// another of its reads. Nothing when that read fails: the balance
+// stands, and the window is unknown, never zero.
+func balanceWindowsOf(ctx context.Context, p Provider, src balanceSource, b []byte) []QuotaWindow {
+	if src.url == vercelCreditsURL {
+		return readVercelPass(b, time.Now())
+	}
 	if src.url != openRouterCredits || p.BalanceURL != "" {
 		return nil
 	}
@@ -1966,6 +2249,9 @@ func balanceWindowsOf(ctx context.Context, p Provider, src balanceSource) []Quot
 	}
 	return []QuotaWindow{w}
 }
+
+// vercelCreditsURL is Vercel AI Gateway's credits, its Token Pass with them.
+const vercelCreditsURL = "https://ai-gateway.vercel.sh/v1/credits"
 
 // balanceAsk asks u with method as src, p's balance query, is asked: with
 // its token when it has one, else with the key as a chat request carries
@@ -1994,6 +2280,16 @@ func balanceAsk(ctx context.Context, p Provider, src balanceSource, u, method st
 		}
 	}
 	req.Header.Set("Accept", "application/json")
+	// a pause a 429 asked for is said as such; then each key at its own
+	// pace (BalanceEvery, slowed after a 429), unless the user asked for
+	// the card again
+	if err := balanceReadLimits.cooldownError(req.URL.String()); err != nil {
+		return nil, err
+	}
+	_, again := refreshing(ctx)
+	if err := balanceReadLimits.due(method, req.URL.String(), p.Key+"\x00"+src.token, p.BalanceReadEvery(), again); err != nil {
+		return nil, err
+	}
 	if err := balanceReadLimits.take(ctx, req.URL.String()); err != nil {
 		return nil, err
 	}
@@ -2207,14 +2503,27 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 		}
 		src, ok := balanceSourceOf(p)
 		zen := !ok && openCodeZen(p)
-		if !ok && !clineKeyCard(p) && !zen && !probesBalance(p) && !hasQuotaGroups(p) {
-			// a key with a balance the user typed: what is left of it
+		if !ok && !clineKeyCard(p) && !zen && !probesBalance(p) && !hasQuotaGroups(p) && !fireworksBalanceKey(p) {
+			// A key with a balance the user typed has a card of its own.
 			if p.TakesOwnBalance() {
 				for _, k := range ownBalanceKeys(p) {
 					jobs = append(jobs, job{k.p, k.user, true, false})
 				}
+				continue
 			}
-			continue
+			// A secondary key may have a balance source even when the first
+			// key is on a plan, as with MiniMax China.
+			ok = slices.ContainsFunc(p.Keys, func(k KeyAccount) bool {
+				if k.Off || k.Key == "" || k.Key == p.Key {
+					return false
+				}
+				q := p.atKeyPlan(k.Plan)
+				q.Key = k.Key
+				return hasBalanceSource(q)
+			})
+			if !ok {
+				continue
+			}
 		}
 		if !zen && hasKeyBalanceAuth(p) {
 			// keys of more than one account, each asked with its own
@@ -2298,7 +2607,13 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 			if j.account {
 				j.p = keyAccountQuery(ctx, j.p)
 			}
-			amount, parts, split, ws, wide, _, err := balanceRead(ctx, j.p)
+			var seen balanceSeen
+			amount, parts, split, ws, wide, _, err := balanceReadSeen(ctx, j.p, &seen)
+			if seen.plan != nil {
+				// a sub2api key's subscription: its name and end in the
+				// card's head, as a plan card has them
+				q.Plan, q.Until = seen.plan.name, seen.plan.until
+			}
 			if errors.Is(err, errNoBalance) {
 				// a reply with no balance for this key, or a relay where
 				// none was found: the balance typed for it, else no card
@@ -2327,7 +2642,7 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 				q.BalanceParts = cardParts(parts)
 				q.BalanceSplit = split
 				q.Windows = append(q.Windows, ws...)
-				q.wideBalance = wide
+				q.whose = balanceWhose(seen, wide)
 				now := time.Now()
 				q.ReadAt = &now
 				// what routing goes by, read just now rather than in a minute,
@@ -2369,8 +2684,8 @@ func KeyBalances(ctx context.Context) []SubscriptionQuota {
 		} else {
 			for i := range out {
 				for _, k := range c.data {
-					if k.Provider == out[i].Provider && strings.EqualFold(k.User, out[i].User) {
-						out[i].SharedBalance = k.SharedBalance
+					if sameCard(k, out[i]) {
+						out[i].SharedBalance, out[i].MaybeShared = k.SharedBalance, k.MaybeShared
 					}
 				}
 			}

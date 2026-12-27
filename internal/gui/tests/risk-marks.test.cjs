@@ -16,6 +16,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -43,11 +44,11 @@ function server(lang, kept) {
 }
 
 const L = {
-  en: { mark: "Ban risk", claude: /^Anthropic may suspend or ban a Claude account/, agy: /^Google may suspend an Antigravity account/ },
-  zh: { mark: "有封号风险", claude: /^Anthropic 可能封禁/, agy: /Antigravity/ },
-  "zh-TW": { mark: "有封號風險", claude: /Anthropic/, agy: /Antigravity/ },
-  ja: { mark: "停止の恐れ", claude: /Anthropic/, agy: /Antigravity/ },
-  de: { mark: "Sperre möglich", claude: /Anthropic/, agy: /Antigravity/ },
+  en: { mark: "Ban risk", lead: "Reminder:", claude: /^Reminder: Anthropic may suspend or ban a Claude account/, agy: /^Reminder: Google may suspend an Antigravity account/ },
+  zh: { mark: "有封号风险", lead: "提醒：", claude: /^提醒：Anthropic 可能封禁/, agy: /^提醒：.*Antigravity/ },
+  "zh-TW": { mark: "有封號風險", lead: "提醒：", claude: /^提醒：.*Anthropic/, agy: /^提醒：.*Antigravity/ },
+  ja: { mark: "停止の恐れ", lead: "注意：", claude: /^注意：.*Anthropic/, agy: /^注意：.*Antigravity/ },
+  de: { mark: "Sperre möglich", lead: "Hinweis:", claude: /^Hinweis: .*Anthropic/, agy: /^Hinweis: .*Antigravity/ },
 };
 
 // no coloured stripe down the left: the mark is a word with a dot
@@ -72,6 +73,17 @@ async function note(page, mark, touch) {
   assert.equal(await mark.getAttribute("aria-expanded"), "true");
   const inside = await pop.evaluate((e) => { const r = e.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth + 1 && r.top >= 0 && r.bottom <= innerHeight + 1; });
   assert.ok(inside, "the note is inside the window");
+  // bold amber "Reminder:" lead clarifies the note is a caution, not an active ban (chen on Discord)
+  const leadStyle = await pop.locator("strong.risk-lead").evaluate((el) => {
+    const s = getComputedStyle(el), probe = document.createElement("span");
+    probe.style.color = "var(--amber)";
+    el.parentElement.append(probe);
+    const amber = getComputedStyle(probe).color;
+    probe.remove();
+    return { text: el.textContent, weight: Number(s.fontWeight), color: s.color, amber };
+  });
+  assert.ok(leadStyle.weight >= 700, `lead fontWeight ${leadStyle.weight}`);
+  assert.equal(leadStyle.color, leadStyle.amber, "lead uses --amber");
   const text = (await pop.textContent()).trim();
   assert.deepEqual(await page.evaluate(() => [editing, signing?.agent ?? null]), [null, null], "the mark's press opened what it sits in");
   await press();
@@ -115,7 +127,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // the Add sheet: every subscription that warns first is marked,
         // the rest aren't
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         const sheet = page.locator("#addSheet");
         const tile = sheet.locator('.tile[data-pick="Claude"]');
         await tile.waitFor();
@@ -128,7 +140,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await sheet.locator('.tile[data-pick="ChatGPT"] .badge.risk').count(), 0, "ChatGPT's tile unmarked");
         const marked = await sheet.locator(".tile .badge.risk").count();
         const warned = await page.evaluate(() => [...document.querySelectorAll("#addSheet .tile[data-pick]")].filter((b) => {
-          const s = SUBS.concat(pluginSubs()).find((x) => [x.name, shortName(x.name)].includes(b.dataset.pick));
+          // a tile's title starts with the whole name
+          const s = SUBS.concat(pluginSubs()).find((x) => b.title.startsWith(t("{name} subscription", { name: x.name }) + " · "));
           return s?.risk;
         }).length);
         assert.equal(marked, warned, "each warned subscription's tile marked, no other");

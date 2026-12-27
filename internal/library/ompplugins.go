@@ -17,6 +17,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/proc"
 )
@@ -451,14 +452,14 @@ func ompSetLock(p ompPlace, x OmpPlugin, on bool) error {
 		if err := os.MkdirAll(p.dir, 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(p.lockPath(), []byte("{\n  \"plugins\": {},\n  \"settings\": {}\n}"), 0o600); err != nil {
+		if err := appdir.WriteNew(p.lockPath(), []byte("{\n  \"plugins\": {},\n  \"settings\": {}\n}")); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 	}
 	var kvs []edit.KV
 	for _, n := range x.pkgs {
 		key := "plugins." + gjson.Escape(n)
-		if _, ok := edit.GetJSONRaw(p.lockPath(), key); ok {
+		if edit.HasJSON(p.lockPath(), key) {
 			kvs = append(kvs, edit.KV{Path: key + ".enabled", Value: on})
 		} else if !x.Marketplace {
 			kvs = append(kvs, edit.KV{Path: key, Value: struct {

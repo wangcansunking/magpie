@@ -52,7 +52,7 @@ const (
 // glmSearches is whether p is a GLM Coding Plan that searches for its own
 // models first: one with a plan's key, while Settings names no searcher.
 func glmSearches(p provider.Provider) bool {
-	return provider.ZhipuSearches(p) && strings.TrimSpace(settings.Shared().Searcher) == ""
+	return provider.ZhipuSearches(p) && strings.TrimSpace(settings.Ref().Searcher) == ""
 }
 
 // glmSearch asks p's GLM Coding Plan's search MCP server, with each of its
@@ -61,6 +61,9 @@ func (s *Server) glmSearch(ctx context.Context, p provider.Provider, query strin
 	keys := provider.ZhipuSearchKeys(p)
 	if len(keys) == 0 {
 		return "", nil, fmt.Errorf("%s: no GLM Coding Plan key to search with", p.Name)
+	}
+	if slices.Contains(ownBarred(ctx), p.ID) {
+		return "", nil, errOwnBarred(p)
 	}
 	// the key magpie's own requests are set to use, if any, alone
 	if ref := agentRef(OwnAgent, p.ID); ref != "" {

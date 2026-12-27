@@ -723,7 +723,7 @@ func (t *chatTurn) read(c chatPageCall) map[string]any {
 // model is offered generate_image; and the model to name for it, "" for
 // Settings' own, when the caller's key may not use that one.
 func chatDraws(r *http.Request) (string, bool) {
-	if settings.Shared().ImageGen == "off" {
+	if settings.Ref().ImageGen == "off" {
 		return "", false
 	}
 	_, shown, def := mediaModelsFor(r, false)
@@ -852,13 +852,14 @@ func toolResultText(res map[string]any) string {
 // events are handed to on as each is written whole, anything else is
 // kept to be read after.
 type sseTap struct {
-	h      http.Header
-	status int
-	sse    bool
-	buf    []byte
-	body   bytes.Buffer
-	on     func(name string, data []byte) bool
-	gone   bool
+	h       http.Header
+	status  int
+	sse     bool
+	buf     []byte
+	unended int // how much of buf no event ends in (eventUnended)
+	body    bytes.Buffer
+	on      func(name string, data []byte) bool
+	gone    bool
 }
 
 func (t *sseTap) Header() http.Header { return t.h }
@@ -885,13 +886,13 @@ func (t *sseTap) Write(p []byte) (int, error) {
 	}
 	t.buf = append(t.buf, p...)
 	for {
-		t.buf = bytes.ReplaceAll(t.buf, []byte("\r\n"), []byte("\n"))
-		end := bytes.Index(t.buf, []byte("\n\n"))
+		end := eventEndFrom(t.buf, t.unended)
 		if end < 0 {
+			t.unended = eventUnended(t.buf)
 			break
 		}
-		frame := t.buf[:end]
-		t.buf = t.buf[end+2:]
+		frame := bytes.ReplaceAll(t.buf[:end], []byte("\r\n"), []byte("\n"))
+		t.buf, t.unended = t.buf[end:], 0
 		var name string
 		var data []byte
 		for line := range bytes.SplitSeq(frame, []byte("\n")) {

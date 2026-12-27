@@ -45,7 +45,9 @@ func WithWindowHolds(qs []provider.SubscriptionQuota, now time.Time) []provider.
 		}
 		s := readLogSnapshot()
 		priceOf, renamed, same := apiPricer(), provider.UsageRenames(), provider.SamePlanAccounts()
-		s.visit(from, func(r Record) { spends.see(qs, r, priceOf, renamed, same) })
+		wanted := wantCallers(renamed, same)
+		wanted.spends(spends)
+		s.visitCallers(from, wanted, func(r Record) { spends.see(qs, r, priceOf, renamed, same) })
 		return spends.apply(out, s.firstOwn)
 	}
 	s := readLogSnapshot()
@@ -58,8 +60,11 @@ func WithWindowHolds(qs []provider.SubscriptionQuota, now time.Time) []provider.
 	if t, wait := spends.since(); wait && t.Before(from) {
 		from = t
 	}
+	wanted := wantCallers(renamed, same)
+	wanted.holds(heldWindowsOf(started, now, s.firstOwn), dry)
+	wanted.spends(spends)
 	out := windowHolds(started, now, s.firstOwn, priceOf, renamed, same, dry, func(fn func(Record)) {
-		s.visit(from, func(r Record) {
+		s.visitCallers(from, wanted, func(r Record) {
 			spends.see(started, r, priceOf, renamed, same)
 			if !r.Time.Before(since) { // holds reads what it always read
 				fn(r)
@@ -104,7 +109,7 @@ func holdsBounds(q provider.SubscriptionQuota, w provider.QuotaWindow, at time.T
 	// An Antigravity pool's window is told, by its models' calls (max2020 on
 	// Discord); the models' own windows drawing on it, and a pool whose
 	// models aren't known, aren't.
-	pool := w.PoolWindow() && len(provider.PoolMembers(q.Windows, w)) > 0
+	pool := w.PoolWindow() && provider.HasPoolMembers(q.Windows, w)
 	// a wallet (Balance) has no whole: its Used, on a capped account, is
 	// what it spent in the cap's period (provider's wallet_spend.go)
 	if w.Unlimited || w.Aside && !pool || w.Family != "" || w.Pool != "" && !pool || w.Balance != nil || math.IsNaN(w.Used) {
@@ -291,11 +296,8 @@ func dryRuns(qs []provider.SubscriptionQuota, hist []provider.QuotaHistory, now 
 // to the same ChatGPT account in Codex, provider.SamePlanAccounts): its
 // calls are counted as that one's.
 func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf func(Record) *catalog.Price, renamed provider.Renames, same map[string]string, dry map[string][]dryRun, read func(func(Record))) []provider.SubscriptionQuota {
-	type slot struct{ q, w int }
-	type span struct{ start, end time.Time }
-	want := map[slot]span{}
-	why := map[slot]string{} // a window not reckoned, and why
-	byAccount := map[string][]slot{}
+	held := heldWindowsOf(qs, now, first)
+	want, why, byAccount := held.want, held.why, held.byAccount
 	cards := map[string][]provider.QuotaWindow{} // account → its card's windows
 	owns := map[string]func(string) string{}
 	ownOf := func(pid string) func(string) string {
@@ -304,37 +306,22 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 		}
 		return owns[pid]
 	}
-	for i, q := range qs {
+	for _, q := range qs {
 		cards[q.Provider+"\x00"+strings.ToLower(q.User)] = q.Windows
-		at := readAtOf(q, now)
-		for j, w := range q.Windows {
-			start, _, no := holdsBounds(q, w, at)
-			switch {
-			case no == "-":
-				continue
-			case no != "":
-				why[slot{i, j}] = no
-				continue
-			case first.IsZero() || first.After(start):
-				why[slot{i, j}] = provider.HoldsBeforeLog
-				continue
-			}
-			k := q.Provider + "\x00" + strings.ToLower(q.User)
-			byAccount[k] = append(byAccount[k], slot{i, j})
-			want[slot{i, j}] = span{start, at}
-		}
 	}
 	if len(want) == 0 && len(why) == 0 {
 		return qs
 	}
-	sums := map[slot]*provider.WindowHolds{}
-	unpriced := map[slot]bool{}
+	sums := map[heldSlot]*provider.WindowHolds{}
+	unpriced := map[heldSlot]bool{}
 	type runKey struct {
 		account string
 		run     int
 	}
 	paidOtherwise := map[runKey]bool{} // the vendor answered a call after a reading of none left
-	inRun := map[slot][]runKey{}       // the dry runs a counted call fell in
+	inRun := map[heldSlot][]runKey{}   // the dry runs a counted call fell in
+	var keys acctKeys
+	var counts callCounts
 	read(func(r Record) {
 		if r.IsRejected() || r.IsReported() || r.Input+r.Output == 0 {
 			return
@@ -345,11 +332,7 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 		// the call answers as the account it went out as, or, when it went
 		// on a key (which names no account, #557), as the key: a plan's
 		// card is on the key, named as the ledger names it (#3747)
-		who := r.Account()
-		if who == "" {
-			who = r.ProviderKeyName
-		}
-		acct := r.Provider + "\x00" + strings.ToLower(who)
+		acct := keys.of(r.Provider, callerOf(&r).who)
 		if to, ok := same[acct]; ok {
 			acct = to
 		}
@@ -366,7 +349,7 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 		}
 		for _, s := range byAccount[acct] {
 			b := want[s]
-			if r.Time.Before(b.start) || r.Time.After(b.end) || !qs[s.q].Windows[s.w].CountsCall(qs[s.q].Windows, r.Model, own) {
+			if r.Time.Before(b.start) || r.Time.After(b.end) || !counts.of(qs, s.q, s.w, r.Provider, r.Model, own) {
 				continue
 			}
 			inRun[s] = append(inRun[s], runs...)
@@ -390,7 +373,7 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 	out := make([]provider.SubscriptionQuota, len(qs))
 	copy(out, qs)
 	cloned := map[int]bool{}
-	window := func(s slot) *provider.QuotaWindow {
+	window := func(s heldSlot) *provider.QuotaWindow {
 		q := &out[s.q]
 		if !cloned[s.q] { // the caller's windows are left as they are
 			q.Windows, cloned[s.q] = append([]provider.QuotaWindow(nil), q.Windows...), true
@@ -433,6 +416,41 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 		w.Holds = h
 	}
 	return out
+}
+
+// heldSlot is a window of a card: its place among the cards, and in it.
+type heldSlot struct{ q, w int }
+
+// heldWindows are the windows windowHolds reckons a whole of from the
+// account's calls in each, from start to end, and why one it doesn't isn't.
+type heldWindows struct {
+	want      map[heldSlot]struct{ start, end time.Time }
+	why       map[heldSlot]string
+	byAccount map[string][]heldSlot // by the card's account key (acctKeys)
+}
+
+func heldWindowsOf(qs []provider.SubscriptionQuota, now, first time.Time) heldWindows {
+	h := heldWindows{map[heldSlot]struct{ start, end time.Time }{}, map[heldSlot]string{}, map[string][]heldSlot{}}
+	for i, q := range qs {
+		at := readAtOf(q, now)
+		for j, w := range q.Windows {
+			start, _, no := holdsBounds(q, w, at)
+			switch {
+			case no == "-":
+				continue
+			case no != "":
+				h.why[heldSlot{i, j}] = no
+				continue
+			case first.IsZero() || first.After(start):
+				h.why[heldSlot{i, j}] = provider.HoldsBeforeLog
+				continue
+			}
+			k := q.Provider + "\x00" + strings.ToLower(q.User)
+			h.byAccount[k] = append(h.byAccount[k], heldSlot{i, j})
+			h.want[heldSlot{i, j}] = struct{ start, end time.Time }{start, at}
+		}
+	}
+	return h
 }
 
 // holdsPrice is what a call weighs in the whole of a window of card's: its
@@ -484,16 +502,32 @@ func apiPricer() func(Record) *catalog.Price {
 	st := settings.Load()
 	wires := st.Wires()
 	prices := map[[5]string]*catalog.Price{}
+	// each provider looked up once, nil when there is none by the id: a
+	// lookup stats the files every provider is read from, ~10ms of a pass
+	// over a busy month's models
+	found := map[string]*provider.Provider{}
+	find := func(id string) *provider.Provider {
+		p, ok := found[id]
+		if !ok {
+			p, _ = provider.Find(id)
+			found[id] = p
+		}
+		return p
+	}
 	one := func(providerID, model string) *catalog.Price {
-		v, ok := provider.MakerPrice(model)
+		// what the user said it is, where that goes before its maker's
+		v, ok := provider.SaidBeforeDated(&st, providerID, model)
+		if !ok {
+			v, ok = provider.MakerPrice(model)
+		}
 		if !ok || v.Cost(1e6, 1e6, 0, 0) == 0 {
 			ok = false
-			if p, err := provider.Find(providerID); err == nil {
+			if p := find(providerID); p != nil {
 				v, ok = p.ListPrice(model)
 			}
 		}
 		if !ok || v.Cost(1e6, 1e6, 0, 0) == 0 { // the model the user said it is (#2344)
-			v, ok = provider.SamePriceIn(st, providerID, model)
+			v, ok = provider.SamePriceIn(&st, providerID, model)
 		}
 		if !ok || v.Cost(1e6, 1e6, 0, 0) == 0 {
 			return nil
@@ -508,7 +542,13 @@ func apiPricer() func(Record) *catalog.Price {
 		}
 		id := r.priceID()
 		tier := r.billedTier()
-		k := [5]string{id, r.Model, served, r.Effort, r.tierKey(tier, served)}
+		// tierKey's variadic append is a heap slice per call; a tier no
+		// model's rate changes in on a date keys as itself
+		tk := tier
+		if catalog.TierDated(tier) {
+			tk = r.tierKey(tier, served)
+		}
+		k := [5]string{id, r.Model, served, r.Effort, tk}
 		if pr, ok := prices[k]; ok {
 			return pr
 		}
@@ -530,4 +570,57 @@ func apiPricer() func(Record) *catalog.Price {
 		prices[k] = pr
 		return pr
 	}
+}
+
+// acctKeys makes the key a card's account goes by in the log,
+// provider + "\x00" + lowercased user, once for each account: building
+// it for every call was the Usage page's largest allocation. What it
+// keeps is its own copy, so a reader whose strings are lent (lentRows)
+// can't change a key under it.
+type acctKeys struct {
+	last acctKey // the log's calls come in runs of one account
+	made map[[2]string]acctKey
+}
+
+type acctKey struct{ provider, who, key string }
+
+func (a *acctKeys) of(provider, who string) string {
+	if a.last.key != "" && provider == a.last.provider && who == a.last.who {
+		return a.last.key
+	}
+	k, ok := a.made[[2]string{provider, who}]
+	if !ok {
+		p, w := strings.Clone(provider), strings.Clone(who)
+		k = acctKey{p, w, p + "\x00" + strings.ToLower(w)}
+		if a.made == nil {
+			a.made = map[[2]string]acctKey{}
+		}
+		a.made[[2]string{p, w}] = k
+	}
+	a.last = k
+	return k.key
+}
+
+// callCounts is CountsCall of card q's window w, remembered for each
+// provider and model a call names: a pass asks it for every logged call
+// against every window of its account, and a log names few models. The
+// answer is the same for each (one own per provider, one qs a pass).
+// Its keys are its own copies, as acctKeys' are.
+type callCounts map[callCount]bool
+
+type callCount struct {
+	q, w            int
+	provider, model string
+}
+
+func (c *callCounts) of(qs []provider.SubscriptionQuota, q, w int, pid, model string, own func(string) string) bool {
+	if v, ok := (*c)[callCount{q, w, pid, model}]; ok {
+		return v
+	}
+	v := qs[q].Windows[w].CountsCall(qs[q].Windows, model, own)
+	if *c == nil {
+		*c = callCounts{}
+	}
+	(*c)[callCount{q, w, strings.Clone(pid), strings.Clone(model)}] = v
+	return v
 }

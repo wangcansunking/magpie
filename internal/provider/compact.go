@@ -17,7 +17,7 @@ import (
 
 // compactOf is the user's threshold for a provider's model: its own, else
 // its provider's "*"; 0 when neither is set.
-func compactOf(s settings.Settings, providerID, model string) int {
+func compactOf(s *settings.Settings, providerID, model string) int {
 	if n := s.ModelCompacts[providerID+"/"+model]; n > 0 {
 		return n
 	}
@@ -29,12 +29,12 @@ func compactOf(s settings.Settings, providerID, model string) int {
 // provider; for a group, the smallest its models have, so none of them
 // outgrows its own. 0 when none is set: settings.Compact then answers.
 func CompactSet(id string) int {
-	return compactSet(settings.Load(), id, GroupFinder())
+	return compactSet(settings.Ref(), id, GroupFinder())
 }
 
 // CompactSetIn is CompactSet with the settings and group finder its caller
 // has already read (CompactFor's).
-func CompactSetIn(s settings.Settings, id string, find func(string) (Group, []Member, bool)) int {
+func CompactSetIn(s *settings.Settings, id string, find func(string) (Group, []Member, bool)) int {
 	return compactSet(s, id, find)
 }
 
@@ -49,7 +49,7 @@ func CompactSetIn(s settings.Settings, id string, find func(string) (Group, []Me
 // settings and the group finder from its caller: an agent's list is built
 // for hundreds of models at magpie's start, and reading both again for
 // each is what EffectivePriceIn saves the same loop.
-func CompactFor(s settings.Settings, e Entry, find func(string) (Group, []Member, bool)) int {
+func CompactFor(s *settings.Settings, e Entry, find func(string) (Group, []Member, bool)) int {
 	if n := compactSet(s, e.ID, find); n > 0 {
 		return n
 	}
@@ -128,7 +128,7 @@ func catalogID(id string) string {
 	return CanonicalRef(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(id), "magpie/"), "[1m]"))
 }
 
-func compactSet(s settings.Settings, id string, find func(string) (Group, []Member, bool)) int {
+func compactSet(s *settings.Settings, id string, find func(string) (Group, []Member, bool)) int {
 	id = catalogID(id)
 	if strings.HasPrefix(id, GroupPrefix) {
 		g, ms, _ := find(id)
@@ -173,7 +173,7 @@ func entryModel(m Member) string {
 // model id, "*" for all of them: what its editor's Compact at shows.
 func CompactsOf(providerID string) map[string]int {
 	out := map[string]int{}
-	for k, n := range settings.Shared().ModelCompacts {
+	for k, n := range settings.Ref().ModelCompacts {
 		if model, ok := strings.CutPrefix(k, providerID+"/"); ok && model != "" && n > 0 {
 			out[model] = n
 		}
@@ -251,8 +251,14 @@ func SetAgentCompact(agent string, c *settings.AgentCompact) error {
 		delete(s.AgentCompacts, agent)
 	} else {
 		n := *c
+		// an agent's own 0 is 272K as picked (settings.ForAgent), so the
+		// two are one value
 		if n.At == settings.WorkingWindow {
 			n.At = 0
+		}
+		// Default window is a whole window, the one each list gives
+		if n.Default {
+			n.Full = true
 		}
 		if had && cur == n {
 			return nil
@@ -304,20 +310,20 @@ func SetAgentCompactPct(agent string, pct int) error {
 }
 
 // SetCompactAt has every model without a threshold of its own compacted at
-// n tokens, Full window turned off; 0 is the working window again
-// (settings.WorkingWindow).
+// n tokens, Full window turned off; 0 is magpie's default again
+// (settings.CompactAt). A typed 272K is kept as 272000, apart from that
+// default: it was kept as 0, and a model the default gives way to (a
+// Remote magpie's GPT-6.1 Sol at the remote's 500K) ran past the 272K the
+// user picked (Brian and cxzlw on Discord).
 func SetCompactAt(n int) error {
 	if n < 0 {
 		return errorf("a compaction threshold is a number of tokens, not %d", n)
 	}
 	s := settings.Load()
-	if n == settings.WorkingWindow {
-		n = 0
-	}
-	if s.CompactAt == n && !s.FullContext {
+	if s.CompactAt == n && !s.FullContext && !s.DefaultWindow {
 		return nil
 	}
-	s.CompactAt, s.FullContext = n, false
+	s.CompactAt, s.FullContext, s.DefaultWindow = n, false, false
 	if err := settings.Save(s); err != nil {
 		return err
 	}

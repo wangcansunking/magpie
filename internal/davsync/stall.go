@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/redirect"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // A sync is never given a time to end in: a backup of tens of MB to a
@@ -40,8 +43,13 @@ func (e *errStalled) Error() string {
 	return fmt.Sprintf("the server didn't answer in %s (%s)", e.after, e.method)
 }
 
-// syncClient is the client WebDAV and S3 are reached with.
-var syncClient = &http.Client{Transport: stallTransport{http.DefaultTransport}}
+// syncClient is the client every sync server is reached with: WebDAV, S3,
+// Azure, Google Drive (its sign-in's token exchange too) and GitHub. Its
+// requests go through Sync and backup's own proxy (SyncProxy) when one is
+// set, else the global one. A read the server sends elsewhere (a cloud
+// drive's own signed address) is followed with nothing of the sync's
+// sign-in, and nothing else is.
+var syncClient = &http.Client{Transport: stallTransport{http.DefaultTransport}, CheckRedirect: redirect.Bare}
 
 // moved is whether the global proxy moved since the last sync request:
 // the sync rides http.DefaultTransport, whose idle connections a switch
@@ -67,6 +75,11 @@ func bigBody(req *http.Request) bool {
 type stallTransport struct{ base http.RoundTripper }
 
 func (t stallTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Sync and backup's own proxy (yue_chen_0218 on X), over the global
+	// one, unless the request names one already; "" follows the global
+	if c := strings.TrimSpace(settings.Shared().SyncProxy); c != "" && netproxy.Choice(req.Context()) == "" {
+		req = req.WithContext(netproxy.With(req.Context(), c))
+	}
 	if moved() {
 		if tr, ok := t.base.(*http.Transport); ok {
 			tr.CloseIdleConnections()

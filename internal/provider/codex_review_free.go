@@ -15,8 +15,12 @@ const CodexAutoReview = "codex-auto-review"
 // review run on another model (one that follows the session, or a stand-in
 // magpie routes it to), or through an API key, is a call like any other.
 func ChatGPTReviewFree(model, plan string) bool {
-	return strings.EqualFold(strings.TrimSpace(model), CodexAutoReview) && !strings.EqualFold(strings.TrimSpace(plan), "free")
+	return strings.EqualFold(strings.TrimSpace(model), CodexAutoReview) && !chatGPTFree(plan)
 }
+
+// chatGPTFree is whether plan, as a ChatGPT sign-in names it, is the Free
+// one: "" is a plan magpie doesn't know, not Free.
+func chatGPTFree(plan string) bool { return strings.EqualFold(strings.TrimSpace(plan), "free") }
 
 // codexReviewFree says whether a call on model through p costs nothing:
 // p is the Codex subscription, which only ever holds ChatGPT sign-ins (an
@@ -26,7 +30,7 @@ func ChatGPTReviewFree(model, plan string) bool {
 // is taken as a paid plan, as the gateway's caps take it (capHeld). The
 // ChatGPT API subscription (chatgpt-api) is not covered: OpenAI said it of
 // Codex's own sign-in, not of its API.
-func (p Provider) codexReviewFree(model string) bool {
+func (p *Provider) codexReviewFree(model string) bool {
 	if p.ID != "codex" || p.Account != nil && p.Account.Agent != "codex" {
 		return false
 	}

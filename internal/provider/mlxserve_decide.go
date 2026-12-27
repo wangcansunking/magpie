@@ -18,13 +18,19 @@ const GPUStackPreset = "gpustack"
 // LlamaCppPreset is llama.cpp's llama-server preset id.
 const LlamaCppPreset = "llamacpp"
 
+// StrataPreset is Strata's preset id.
+const StrataPreset = "strata"
+
+// MagnitudePreset is Magnitude's preset id.
+const MagnitudePreset = "magnitude"
+
 // MLX-Serve (github.com/ddalcu/mlx-serve) serves decision models —
 // Clef, Clef-Flash, Kev, Laya, D1 — at POST /v1/systemone (and /v1/decisions),
 // System One's questions and answers. Its /v1/models lists them alongside
 // chat models, marking them with capabilities: ["decisions"]. That list
 // is the provider's decision models, as oMLX's and OpenRouter's are
 // (listsDecisions), and a model without that capability stays a chat model.
-func (p Provider) mlxServeDecides() bool {
+func (p *Provider) mlxServeDecides() bool {
 	return p.Preset == MLXServePreset && p.Decide != "" && !p.DecideOnly()
 }
 

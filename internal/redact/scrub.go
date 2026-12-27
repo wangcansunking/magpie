@@ -54,7 +54,7 @@ func SecretName(name string) bool {
 		c := name[i]
 		if c >= 0x80 {
 			n := strings.ToLower(name)
-			return secretName.MatchString(n) && !strings.HasSuffix(n, "tokens") && !strings.HasSuffix(n, "token_count")
+			return secretName.MatchString(n) && !strings.HasSuffix(n, "tokens") && !strings.HasSuffix(n, "token_count") && !cursorTokenField(name)
 		}
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
@@ -89,7 +89,7 @@ func SecretName(name string) bool {
 			return true
 		}
 	}
-	if letters&maskToken == maskToken && strings.Contains(n, "token") {
+	if letters&maskToken == maskToken && strings.Contains(n, "token") && !cursorTokenField(name) {
 		return true
 	}
 	if letters&maskSecret == maskSecret && strings.Contains(n, "secret") {
@@ -292,15 +292,24 @@ func ScrubJSON(body []byte) []byte {
 		return out
 	}
 	lines := strings.SplitAfter(string(body), "\n")
+	changed := false
 	for i, l := range lines {
 		if rest, ok := strings.CutPrefix(l, "data:"); ok {
 			trimmed := strings.TrimSpace(rest)
 			if out, ok := scrubJSON([]byte(trimmed)); ok && trimmed != "" {
 				lines[i] = "data: " + string(out) + l[len(strings.TrimRight(l, "\r\n")):]
+				changed = changed || lines[i] != l
 				continue
 			}
 		}
 		lines[i] = Scrub(l)
+		changed = changed || lines[i] != l
+	}
+	// with nothing taken out, body itself, as for JSON: a cut body isn't
+	// JSON, and every one Recent calls sends an observer was joined and
+	// copied twice more to give back the bytes it came with
+	if !changed {
+		return body
 	}
 	return []byte(strings.Join(lines, ""))
 }

@@ -13,7 +13,7 @@
 // installed a commit newer than the one it found (matrix0487, #4802: New
 // commits and Update all stayed, and Update said it was up to date; these
 // are the reporter's commits). Its
-// page is the README it was installed with, with no npm link and a Source
+// page is the README it was installed with, with no npm link and a GitHub
 // link to the repository. A click scrolls nothing. English and Chinese; the
 // API is faked here.
 const assert = require("node:assert/strict");
@@ -83,8 +83,8 @@ function server(lang, asked, repo) {
 }
 
 const L = {
-  en: { hint: "npm package, GitHub repo (github:owner/repo) or a folder", install: "Install", installed: "Installed", update: "Update", check: "Check for updates", all: "Update all", fresh: "New commits", done: "my-oc-plugin updated to " + LATER, source: "Source" },
-  zh: { hint: "npm 包名、GitHub 仓库（github:owner/repo）或本机文件夹", install: "安装", installed: "已安装", update: "更新", check: "检查更新", all: "全部更新", fresh: "有新提交", done: "my-oc-plugin 已更新到 " + LATER, source: "源码" },
+  en: { hint: "npm package, GitHub repo (github:owner/repo) or a folder", install: "Install", installed: "Installed", update: "Update", check: "Check for updates", all: "Update all", fresh: "New commits", done: "my-oc-plugin updated to " + LATER },
+  zh: { hint: "npm 包名、GitHub 仓库（github:owner/repo）或本机文件夹", install: "安装", installed: "已安装", update: "更新", check: "检查更新", all: "全部更新", fresh: "有新提交", done: "my-oc-plugin 已更新到 " + LATER },
 };
 
 const shot = async (loc, name) => {
@@ -141,7 +141,6 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(await vers(), ["v1.0.0", HAVE]);
         assert.match(await row.locator(".pm-ver", { hasText: HAVE }).getAttribute("title"), /github:owner\/repo/);
         const up = row.locator(".val button", { hasText: new RegExp("^" + w.update + "$") });
-        const foot = view.locator(".pm-foot");
         // Update all is with the plugins it names, above the list
         const bar = view.locator(".pm-updates");
         assert.equal(await up.count(), 0, "at its repository's commit, a git plugin has no Update");
@@ -152,7 +151,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // the repository moves on, its package.json's version the same:
         // Check for updates finds it
         repo.head = NEXT;
-        await foot.locator("button", { hasText: w.check }).click();
+        await view.locator(".pm-bar .pm-check", { hasText: w.check }).click();
         await row.locator(".pm-chip", { hasText: w.fresh }).waitFor();
         assert.match(await row.locator(".pm-chip", { hasText: w.fresh }).getAttribute("title"), new RegExp(HAVE + ".*github:owner/repo.*" + NEXT));
         assert.equal(await up.count(), 1, "a git plugin behind its repository can be updated");
@@ -173,13 +172,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await row.locator(".pm-chip", { hasText: w.fresh }).count(), 0);
         assert.equal(await bar.locator("button", { hasText: w.all }).count(), 0);
 
-        // its page: the README it came with, no npm link, the repository as Source
+        // its page: the README it came with, no npm link, the repository as GitHub (25e0571004)
         await row.locator(".who").click();
         const dlg = page.locator("#modal .pm-detail");
         await dlg.locator(".pm-md", { hasText: "A plugin installed from its repository." }).waitFor();
         assert.deepEqual(asked.filter(([k]) => k === "page").pop(), ["page", SPEC], "the plugin's own folder is what's asked for");
         assert.equal(await dlg.locator(".pm-links a", { hasText: "npm" }).count(), 0, "npm has no page for it");
-        const src = dlg.locator(".pm-links a", { hasText: w.source });
+        const src = dlg.locator(".pm-links a", { hasText: "GitHub" });
         assert.equal(await src.getAttribute("href"), "https://github.com/owner/repo");
         await shot(page.locator("#modal .dialog"), `plugins-git-page-${engine}-${lang}`);
         await src.click();

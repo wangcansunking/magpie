@@ -17,7 +17,7 @@ import (
 func sentGenOf(m map[sentKey][]span) sentGen {
 	sentMemo.Lock()
 	defer sentMemo.Unlock()
-	g := sentGen{texts: make(map[sentKey]uint32, len(m))}
+	var g sentGen
 	for k, sp := range m {
 		pl, ok := sentPlaces(sp)
 		if !ok || !g.put(k, pl) {
@@ -42,8 +42,8 @@ func decodeSpans(b []byte) (map[sentKey][]span, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[sentKey][]span, len(g.texts))
-	for k := range g.texts {
+	out := make(map[sentKey][]span, g.texts.len())
+	for k := range g.texts.all {
 		pl, _ := g.get(k)
 		out[k] = sentSpansOf(pl)
 	}
@@ -142,6 +142,7 @@ func TestSentPlacesKeepWhatWasFound(t *testing.T) {
 	sp := []span{
 		{start: 0, end: math.MaxUint32, kind: "MY_OWN_RULE", by: ByRule, score: 0.123456789, bare: true},
 		{start: 7, end: 7, kind: "EMAIL", by: ByModel, score: math.SmallestNonzeroFloat64},
+		{start: 9, end: 18, kind: "USCC", by: ByPlugin, cat: "plugin:test:uscc"},
 	}
 	sentMemo.Lock()
 	pl, ok := sentPlaces(sp)
@@ -161,8 +162,71 @@ func TestSentPlacesKeepWhatWasFound(t *testing.T) {
 	}
 }
 
+// A plugin span's category survives the on-disk sent cache, so after a
+// restart a replayed find still follows its own pack's switch.
+func TestSentFileKeepsPluginCategory(t *testing.T) {
+	sp := []span{{start: 3, end: 8, kind: "USCC", by: ByPlugin, score: 0.9, cat: "plugin:test:uscc"}}
+	key := sentKey{7}
+	b := encodeSent(map[sentKey][]span{key: sp})
+	got, err := decodeSpans(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got[key], sp) {
+		t.Fatalf("decoded %+v, want %+v", got[key], sp)
+	}
+}
+
+func TestSentFileV2MigratesOnlyWithoutRulePacks(t *testing.T) {
+	const text = "samplecompany"
+	options := Options{Personal: true, Route: "provider/model"}
+	legacy := sentKeyFor(key(), text, sentKnown, options, true)
+	current := sentKeyFor(key(), text, sentKnown, options, false)
+	if legacy == current {
+		t.Fatal("the new key still uses the legacy header")
+	}
+	data := binary.AppendUvarint([]byte(sentMagicV2), 1)
+	data = append(data, legacy[:]...)
+	data = append(data, 1, 0, byte(len(text)))
+	for _, field := range []string{"PERSON", ByKnown} {
+		data = binary.AppendUvarint(data, uint64(len(field)))
+		data = append(data, field...)
+	}
+	data = binary.LittleEndian.AppendUint64(data, math.Float64bits(0.75))
+	data = append(data, 0)
+	path := sentOnDisk(t, nil, nil)
+	SetSentPath("")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	SetSentPath(path)
+	withPack := options
+	withPack.PluginKinds = []PluginKind{{Kind: "PERSON", Cat: "plugin:pack:person"}}
+	if found := sentSpans(sentKnown, text, withPack, func() []span { return nil }); len(found) != 0 {
+		t.Fatalf("a legacy result was reused for a pack: %+v", found)
+	}
+	want := []span{{end: len(text), kind: "PERSON", by: ByKnown, score: 0.75}}
+	got := sentSpans(sentKnown, text, options, func() []span {
+		t.Fatal("a compatible v2 entry was missed")
+		return nil
+	})
+	if !slices.Equal(got, want) {
+		t.Fatalf("converted v2 spans: %+v", got)
+	}
+	FlushSent()
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.HasPrefix(data, []byte(sentMagic)) {
+		t.Fatalf("v2 file was not upgraded: %v", err)
+	}
+	migrated, err := decodeSpans(data)
+	if err != nil || !slices.Equal(migrated[current], want) {
+		t.Fatalf("new key has %+v, want %+v: %v", migrated[current], want, err)
+	}
+}
+
 // What the memo holds of a live magpie's texts, read from its file: 5.8
-// MB as a map of whole hashes to slices of spans.
+// MB as a map of whole hashes to slices of spans, 1.9 MB as one of half
+// hashes to where the spans are.
 func TestSentMemoHeldSmall(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "redact-sent")
 	if err := os.WriteFile(path, sentFileV1(51928), 0o600); err != nil {
@@ -183,13 +247,13 @@ func TestSentMemoHeldSmall(t *testing.T) {
 	SetSentPath(path)
 	sentMemo.Lock()
 	loadSent()
-	n := len(sentMemo.old.texts)
+	n := sentMemo.old.texts.len()
 	sentMemo.Unlock()
 	held := int64(heapInUse()) - int64(before)
 	if n != 51928 {
 		t.Fatalf("%d texts read", n)
 	}
-	if held > 3<<20 {
+	if held > 1_600_000 {
 		t.Fatalf("51,928 texts hold %.2f MB", float64(held)/1e6)
 	}
 	t.Logf("51,928 texts hold %.2f MB", float64(held)/1e6)

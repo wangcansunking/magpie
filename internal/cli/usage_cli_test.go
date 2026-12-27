@@ -2,6 +2,9 @@ package cli
 
 import (
 	"encoding/csv"
+	"os"
+	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -39,6 +42,60 @@ func midnightUsageClock(t *testing.T, midnight time.Time) {
 		return midnight.Add(-100 * time.Millisecond)
 	}
 	t.Cleanup(func() { stats.Clock = old })
+}
+
+// A usage log that is there and can't be read is said so, not "no calls"
+// (#11204), after what could be read of it, and the command fails.
+func TestUsageSaysLogUnread(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("a file's mode keeps neither its owner on Windows nor root out")
+	}
+	groupsHome(t)
+	stats.Append(stats.Record{Time: time.Now(), Agent: "codex", Provider: "a", Model: "m", Input: 10, Status: 200})
+	log := stats.Path()
+	if err := os.Chmod(log, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(log, 0o600) })
+	for _, args := range [][]string{{"usage", "all"}, {"usage", "--csv", "all"}} {
+		var out strings.Builder
+		err := usageTo(&out, args)
+		if err == nil || !strings.Contains(err.Error(), "usage.jsonl can't be read (permission denied); calls may be missing") {
+			t.Errorf("%v: %v", args, err)
+		}
+		if strings.Contains(out.String(), "no calls") {
+			t.Errorf("%v said there were none: %q", args, out.String())
+		}
+		if out.Len() > 0 {
+			// the CSV's header alone is a file of no calls
+			t.Errorf("%v printed %q with nothing read", args, out.String())
+		}
+	}
+
+	// the agents' own calls, read from their session files, are shown, and
+	// not that there were none through magpie
+	old := stats.LogCalls
+	stats.LogCalls = func(time.Time) []sessions.Call {
+		return []sessions.Call{{Time: time.Now(), Agent: "codex", Session: "c1", Model: "gpt-6-luna", Tokens: sessions.Tokens{Input: 1200, Output: 300}}}
+	}
+	t.Cleanup(func() { stats.LogCalls = old })
+	var own strings.Builder
+	if err := usageTo(&own, []string{"usage", "all"}); err == nil || !strings.Contains(own.String(), "gpt-6-luna") || strings.Contains(own.String(), "no calls through magpie") {
+		t.Errorf("with calls of the agents' own: %v %q", err, own.String())
+	}
+	own.Reset()
+	if err := usageTo(&own, []string{"usage", "--csv", "all"}); err == nil || !strings.Contains(own.String(), "gpt-6-luna") {
+		t.Errorf("the CSV with calls of the agents' own: %v %q", err, own.String())
+	}
+	stats.LogCalls = old
+
+	if err := os.Chmod(log, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := usageTo(&out, []string{"usage", "all"}); err != nil || !strings.Contains(out.String(), "Codex") {
+		t.Errorf("put right: %v %q", err, out.String())
+	}
 }
 
 // magpie usage --csv writes the period's requests, newest first, one row
@@ -87,7 +144,7 @@ func TestUsageCSV(t *testing.T) {
 
 // magpie usage --csv --provider <id> writes only that provider's calls
 // (lzyleo on Discord), as --provider=<id> does, beside --account too; a
-// --provider without --csv or without a value is turned away.
+// --provider without a value is turned away.
 func TestUsageCSVByProvider(t *testing.T) {
 	groupsHome(t)
 	now := holdUsageClock(t, time.Date(2026, 9, 30, 12, 0, 0, 0, time.Local))
@@ -125,7 +182,7 @@ func TestUsageCSVByProvider(t *testing.T) {
 	if got := rows("--csv", "--provider", "nobody", "today"); len(got) != 0 {
 		t.Fatalf("a provider with no calls gave %q", got)
 	}
-	for _, args := range [][]string{{"--provider", "a"}, {"--csv", "--provider"}, {"--csv", "--provider="}, {"--csv", "--provider", "--days", "1"}} {
+	for _, args := range [][]string{{"--csv", "--provider"}, {"--csv", "--provider="}, {"--csv", "--provider", "--days", "1"}} {
 		var b strings.Builder
 		if err := usageTo(&b, append([]string{"usage"}, args...)); err == nil {
 			t.Errorf("%q was taken", args)
@@ -251,5 +308,41 @@ func TestUsageSaysCredits(t *testing.T) {
 		if strings.Contains(l, "pi") && strings.Contains(l, "credits") {
 			t.Fatalf("a row with no credits said says some: %q", l)
 		}
+	}
+}
+
+// magpie usage says how fast the replies wrote as the app's Usage page
+// and the TUI do (ledGroupSpeed): a measured speed with how many timed
+// replies it is of, a floor of those read from session files with "≥" and
+// how many they are, the one of more replies first; on the totals and on
+// the agent's and the model's rows.
+func TestUsageSaysTokensASecond(t *testing.T) {
+	groupsHome(t)
+	now := holdUsageClock(t, time.Date(2026, 9, 30, 12, 0, 0, 0, time.Local))
+	// 500 tokens 1 s to the first and 5 s in all: 125 a second after it
+	stats.Append(stats.Record{Time: now.Add(-time.Minute), Agent: "claude", Provider: "relay", Model: "m", Input: 50, Output: 500, TTFT: 1000, Millis: 5000, Status: 200})
+	old := stats.LogCalls
+	stats.LogCalls = func(time.Time) []sessions.Call {
+		return []sessions.Call{
+			{Time: now.Add(-5 * time.Minute), Agent: "claude", Session: "c1", Model: "gpt-6-luna", Tokens: sessions.Tokens{Input: 1200, Output: 600}, TTFT: 1000, Millis: 4000},
+			{Time: now.Add(-4 * time.Minute), Agent: "claude", Session: "c1", Model: "gpt-6-luna", Tokens: sessions.Tokens{Input: 1300, Output: 2000}, Millis: 20000},
+			{Time: now.Add(-3 * time.Minute), Agent: "claude", Session: "c1", Model: "gpt-6-luna", Tokens: sessions.Tokens{Input: 1400, Output: 2000}, Millis: 20000},
+		}
+	}
+	t.Cleanup(func() { stats.LogCalls = old })
+	var b strings.Builder
+	if err := usageTo(&b, []string{"usage", "today"}); err != nil {
+		t.Fatal(err)
+	}
+	gw, own, ok := strings.Cut(b.String(), "not through magpie")
+	if !ok {
+		t.Fatal(b.String())
+	}
+	if n := strings.Count(gw, "ttft 1.0 s · 125 tok/s · 1 timed reply"); n < 3 { // the totals, the agent, the model (and the session)
+		t.Errorf("the gateway's calls say 125 tok/s %d times:\n%s", n, gw)
+	}
+	floorFirst := regexp.MustCompile(`ttft 1.0 s · ≥\d+ tok/s · 2 replies; 200 tok/s · 1 timed reply`)
+	if n := len(floorFirst.FindAllString(own, -1)); n < 3 {
+		t.Errorf("the agents' own calls say floor then speed %d times:\n%s", n, own)
 	}
 }

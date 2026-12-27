@@ -21,7 +21,7 @@
   // let go, and loads again the next time it is opened, unless its
   // package keeps it (magpie.page.keepAlive)
   const IDLE_MS = 10 * 60e3;
-  const pages = new Map(); // key → { entry, frame, hello, timer, shown, idle }
+  const pages = new Map(); // key → { entry, frame, hello, timer, shown, idle, busy }
   const panels = new Map(); // frame → { entry, frame, context, hello, timer, body }
   let panelList = []; // /api/plugin-panels: every panel of a plugin on
   let ctx = null;
@@ -53,9 +53,15 @@
   function post(win, msg) { win?.postMessage({ magpie: 1, ...msg }, "*"); }
 
   // the theme or the language changed: every page open is told
+  // Read only when a frame is there to hear it: theme() reads the computed
+  // style, and run on every write to <html>'s style it laid the whole open
+  // page out again at once (jimlee0824v2 on X). A frame that says hello
+  // later is sent the theme then
   function pushTheme() {
+    const to = [...pages.values(), ...panels.values()].filter((p) => p.hello);
+    if (!to.length) return;
     const data = theme();
-    for (const p of [...pages.values(), ...panels.values()]) if (p.hello) post(p.frame?.contentWindow, { event: "theme", data });
+    for (const p of to) post(p.frame?.contentWindow, { event: "theme", data });
   }
   new MutationObserver(pushTheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "lang", "class", "style"] });
   // the look's stylesheet taken again (appearance.js lookPaint): a picture
@@ -81,6 +87,15 @@
     if (p.shown === visible) return;
     p.shown = visible;
     if (p.hello) post(p.frame?.contentWindow, { event: "visibility", data: { visible } });
+    renderBusy();
+  }
+
+  // A page at work that the reader left (magpie.busy: the chat page while
+  // it answers) shows as a pill in the header that takes them back to it
+  // (chen on Discord: a chat left mid-answer was easy to forget).
+  // pagebusy.js draws it, imported once a page says it is busy.
+  function renderBusy() {
+    if ([...pages.values()].some((p) => p.busy) || !$("#pageBusy").hidden) import("./pagebusy.js").then(() => pageBusy(pages, titled));
   }
 
   // the page's frame, made the first time the page is opened (and again
@@ -104,6 +119,7 @@
     p.frame = f;
     p.hello = false;
     p.shown = true;
+    p.busy = false;
     p.ready = new Promise((resolve, reject) => {
       p.said = resolve;
       clearTimeout(p.timer);
@@ -115,7 +131,8 @@
 
   // the reader went to another page: this one is told, and its frame is
   // let go after IDLE_MS there, with what it holds (its scripts, timers,
-  // connections); one that is back by then, or keeps itself, stays
+  // connections); one that is back by then, or keeps itself, stays, and
+  // one at work (magpie.busy) is let go IDLE_MS after it is done
   function leave(key) {
     const p = pages.get(key);
     if (!p?.frame) return;
@@ -123,29 +140,12 @@
     clearTimeout(p.idle);
     if (p.entry.keepAlive) return;
     p.idle = setTimeout(() => {
-      if (view === key || !p.frame) return;
+      if (view === key || !p.frame || p.busy) return;
       clearTimeout(p.timer);
       p.frame.remove();
       p.frame = null;
       p.hello = false;
     }, IDLE_MS);
-  }
-
-  // A page that goes on to its local service, in the desktop window: a
-  // service whose frame-ancestors keeps this window out (`*` doesn't
-  // take wails://) leaves the frame blank, with nothing the window can
-  // see, so the server reads the service's headers (pageframed.go) and
-  // the page says why instead (maohy915 on X: 窗口预热 was empty on a
-  // Mac). A browser's page reaches its service through the server.
-  async function framedCheck(p) {
-    if (p.entry.service) return;
-    const f = p.frame;
-    let r;
-    try { r = await api("plugin-pages/framed", { spec: p.entry.spec }); } catch { return; }
-    if (!r?.refused || p.frame !== f || !f?.isConnected) return;
-    const why = t("{name}'s page can't be shown in magpie's window: its local service allows only other windows to frame it ({policy}). Update the plugin; if it is up to date, tell its author.", { name: titled(p.entry), policy: r.refused });
-    console.error(`[magpie] ${p.entry.name}: page ${p.entry.key}: ${why}`);
-    broke(p.entry.key, why);
   }
 
   async function answer(p, m) {
@@ -155,11 +155,12 @@
         p.hello = true;
         clearTimeout(p.timer);
         p.said?.();
-        if (!p.context) framedCheck(p);
+        // pageframed.js: a service that keeps this window out of its frame
+        if (!p.context && !e.service) import("./pageframed.js").then(() => framedCheck(p, titled, broke), () => {});
         // a panel is told where it is: the provider whose editor it is in;
         // a page served to a browser, where its local service is through
         // this server (pageservice.go), relative to the page
-        return { ...theme(), context: p.context || {}, service: (!p.context && e.service) || "", visible: p.shown ?? true };
+        return { ...theme(), panel: !!p.context, context: p.context || {}, service: (!p.context && e.service) || "", visible: p.shown ?? true };
       case "theme":
         return theme();
       case "options.get":
@@ -176,14 +177,30 @@
         if (!e.reads.includes(name)) throw new Error(t("{name} doesn't ask to read {what}", { name: titled(e), what: name }));
         return api("plugin-pages/read", { spec: e.spec, read: name, params: m.params?.params || {} });
       }
-      case "asset":
-        return import("./pageshare.js").then(() => pageAsset(e.url, m.params?.url));
       // pluginlink.js says when a page may
       case "plugin.open":
         return import("./pluginlink.js").then((x) => x.fromPage(p, m));
+      // external http(s) link from a sandboxed frame (chen on Discord):
+      // handled before any await so magpie web's window.open stays inside
+      // the click's user activation
+      case "url.open": {
+        let u, s = m.params?.url;
+        try { if (typeof s === "string" && s.length <= 4096) u = new URL(s); } catch {}
+        if (!u || !/^https?:$/.test(u.protocol) || u.username || u.password || u.origin === location.origin) throw new Error("magpie.open: external http(s) only");
+        if (document.hidden || !(p.context ? p.frame.isConnected && p.frame.offsetParent : view === p.entry.key && p.shown !== false)) throw new Error("magpie.open: only while seen");
+        if (!document.hasFocus() || document.activeElement !== p.frame || navigator.userActivation?.isActive === false) throw new Error("magpie.open: only on the reader's click or key in the page");
+        if (Date.now() - p.openedUrl < 500) throw new Error("magpie.open: one link at a time");
+        p.openedUrl = Date.now();
+        await api("open", { url: u.href });
+        return { ok: true };
+      }
+      // what the frame can't reach itself (a file, the clipboard): the
+      // window does it, in pageshare.js, loaded the first time
+      case "asset":
+      case "text.copy":
       case "image.copy":
       case "image.save":
-        return import("./pageshare.js").then(() => pageShare(e.spec, m.method === "image.save", m.params));
+        return import("./pageshare.js").then(() => pageCall(p, m));
     }
     throw new Error(t("No such call: {what}", { what: String(m.method) }));
   }
@@ -207,6 +224,12 @@
       if (p.context) panelBroke(p, why); else broke(key, why);
       return;
     }
+    // a page says it is at work, or done (renderBusy): done while away, it
+    // is let go IDLE_MS after; a panel has no pill
+    if (m.method === "busy") {
+      if (key) { p.busy = m.params?.busy === true; if (!p.busy && view !== key) leave(key); renderBusy(); }
+      return;
+    }
     // a panel is as tall as what it draws; a page fills its view
     if (m.method === "size") {
       const h = Number(m.params?.height);
@@ -217,7 +240,8 @@
     try {
       post(src, { id: m.id, result: await answer(p, m) });
     } catch (err) {
-      post(src, { id: m.id, error: String(err?.message || err) });
+      // with its code, when it has one a page can act on (options_too_large)
+      post(src, { id: m.id, error: String(err?.message || err), ...(typeof err?.code === "string" && { code: err.code }) });
     }
   });
 
@@ -247,6 +271,8 @@
     b.append(el("span", "", titled(e)));
     b.onclick = () => { if (b.dataset.dragged) return; show(e.key); b.blur(); };
     b.addEventListener("pointerdown", (ev) => hold(b, ev));
+    // its plugin removed from here (chen on Discord): pluginpagemenu.js
+    b.oncontextmenu = (ev) => { ev.preventDefault(); import("./pluginpagemenu.js").then((m) => m.open(b, pages.get(e.key)?.entry || e, ev, titled)).catch(statusErr); };
     return b;
   }
 
@@ -315,7 +341,7 @@
       if (part) part.title = titled(e);
       let b = nav.querySelector(`button[data-plugin-page][data-view="${e.key}"]`);
       if (!b) b = tab(e);
-      else b.querySelector("span").textContent = titled(e);
+      else b.querySelector(":scope > span").textContent = titled(e);
       b.classList.toggle("on", view === e.key);
       // in the place of the built-in page it replaces, which steps aside
       // (and the reader on it is taken to the plugin's); else in the
@@ -331,6 +357,8 @@
       at.after(b);
       at = b;
     }
+    // a page gone, or loaded again, has no work to show
+    renderBusy();
     // a tab made here comes after start.js's navHides: the pages the
     // reader left out of the sidebar (navpages.js) stay out, a plugin's
     // too (dolacmeo on X: hidden at once, back after a reload; #7335), and
@@ -340,12 +368,13 @@
     window.renderNavPages?.();
     // a reload of a plugin's page, or the one the window was left on,
     // comes back to it once its tab is there; the one left on not when
-    // it is left out of the sidebar, as a built-in page (start.js)
-    if (view === "agents" && !opened) {
+    // it is left out of the sidebar, as a built-in page (start.js's
+    // startWant, from the page the window started on). Come before start.js
+    // has run, neither is there yet, and there is nothing to do: the page
+    // is among those start.js can open on, and it opens it (#11257)
+    if (view === (window.startView ?? view) && !opened) {
       opened = true;
-      let want = params.get("view") || "";
-      if (!want) { try { want = localStorage.getItem("magpie.lastView") || ""; } catch { /* none kept */ } if (navMine().includes(want)) want = ""; }
-      if (pages.has(want)) show(want);
+      if (pages.has(window.startWant)) show(startWant);
     }
   }
   let opened = false;
@@ -403,7 +432,14 @@
     return /^https?:$/.test(location.protocol) ? url + (url.includes("?") ? "&" : "?") + "_o=" + encodeURIComponent(location.origin) : url;
   }
 
-  // a panel's frame in body, told context once it says hello
+  // a panel's frame in body, told context once it says hello. It loads
+  // once it is laid out with a width: a frame in a hidden slot (Settings'
+  // Plugins tab before it is opened) has none in WebKit, so a panel that
+  // measures itself by its document's scrollHeight, which is never less
+  // than the frame's own height, was told every character was a line and
+  // stayed that tall (Gray's panel, a card over the whole tab). Loaded at
+  // its real width it is as tall as what it draws. The frame is there at
+  // once, at its size, so nothing around it moves while it waits.
   function panelFrame(e, context, body) {
     const f = document.createElement("iframe");
     f.className = "plugin-frame plugin-panel-frame";
@@ -411,10 +447,15 @@
     f.setAttribute("referrerpolicy", "no-referrer");
     f.setAttribute("allow", "");
     f.title = titled(e);
-    f.src = framed(e.url);
     const p = { entry: e, frame: f, context, body, hello: false, broken: false };
-    p.timer = setTimeout(() => { if (!p.hello) panelBroke(p, t("{name}'s page didn't answer", { name: titled(e) })); }, HELLO_MS);
     panels.set(f, p);
+    const wait = new ResizeObserver(([r]) => {
+      if (!r.contentRect.width) return;
+      wait.disconnect();
+      f.src = framed(e.url);
+      p.timer = setTimeout(() => { if (!p.hello) panelBroke(p, t("{name}'s page didn't answer", { name: titled(e) })); }, HELLO_MS);
+    });
+    wait.observe(f);
     body.replaceChildren(f);
   }
 

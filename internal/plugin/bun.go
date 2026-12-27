@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,34 +23,37 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/ghtoken"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/libc"
 	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/source"
 	"github.com/yetone/magpie/internal/stall"
+	"github.com/yetone/magpie/internal/update"
 )
 
 // BunVersion is the Bun magpie downloads to run plugins with the first
 // time one is needed, and the oldest it runs them on: newer releases are
 // taken as they come (see CheckBun). Update bunSums below, testenv.MinBun
 // and test.yml's bun-version when it changes.
-const BunVersion = "1.4.2"
+const BunVersion = "1.5.0"
 
 // bunSums are the SHA-256s of BunVersion's builds, from Bun's own
 // SHASUMS256.txt. They let the default Bun be downloaded through a mirror
 // when Bun's GitHub release page can't be reached.
 var bunSums = map[string]string{
-	"bun-darwin-aarch64.zip":             "90987a3a16d7db556d886ac3d551e7b6d3edf0a1cf43acaed622e8676be1d12f",
-	"bun-darwin-x64.zip":                 "80520d7e17526308c9185d261679ac6d27798d3803a0e9f7ff9121ab8affb012",
-	"bun-linux-aarch64.zip":              "54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7",
-	"bun-linux-x64-baseline.zip":         "c678040f14fe0440eb839d37cbd0ce4c051a32da72806ac97de6a6aab6bf728f",
-	"bun-linux-aarch64-musl.zip":         "71760b6c8ea30623b81a4907cb815d48e2ea266f2e73e751534a44a0607950df",
-	"bun-linux-x64-musl-baseline.zip":    "76e1db84e98f22f78de0a87e309bfbbf297732847f9720db36750646c85c8c18",
-	"bun-windows-x64-baseline.zip":       "78c221c2376f79731ccf4e4af0b3bb46d81fefa3296c5abee09ad8a1b21e68c6",
-	"bun-windows-aarch64.zip":            "a7a16b876a305fd1029c66dbd27007b4f6112ae896532f675878731a21e50cfd",
-	"bun-linux-aarch64-android.zip":      "a1c7e2983f1bb65146beb256a4d72449f23042412bc2cf278aa6397ba27e0274",
-	"bun-linux-x64-android-baseline.zip": "fe36d8d4795e0eadc22fb6696d44d168491c2e5b9b7cbb12b8c96b0c0c40a4f9",
+	"bun-darwin-aarch64.zip":             "f194c2c97c18cf3b1e55b5be86bcc6f31d8fb614e196da266986df44027e6e67",
+	"bun-darwin-x64.zip":                 "02fc11bf84ae4fc0ff8b63e744f4e25599a277109e144f65b0e2f491bc9e29d5",
+	"bun-linux-aarch64.zip":              "24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159",
+	"bun-linux-x64-baseline.zip":         "95e57eecbe15d4570b0353bad0e9eee33656c8a4e533aee867781adbe2da701d",
+	"bun-linux-aarch64-musl.zip":         "b5f0ded586b0df8b01e6ed6747c7e34fe3deed2f3e2a5600c5c43172b2af2d43",
+	"bun-linux-x64-musl-baseline.zip":    "a68553da0160d45be95d8eca6d4a34320877edf6e5b81286d69080cd956bfa74",
+	"bun-windows-x64-baseline.zip":       "b6f2774ac46a886adfc51882b1246fb2bc7ea54eda23de045877c09c65990238",
+	"bun-windows-aarch64.zip":            "57487677cf4310a3770b6eab8758611cb267a40b50df5f13eefd0bcdff2e42c5",
+	"bun-linux-aarch64-android.zip":      "9610f78e357d65578f6ce79f0737c8b7ac9e4f0388df43f9986da330b58552df",
+	"bun-linux-x64-android-baseline.zip": "3f2dd66e873a68f19608068669e6c40d8da73d66e3b84e63bf7353d1151bce41",
 }
 
 func bunChecksum(version, target string) string {
@@ -312,6 +316,29 @@ func HasBun() bool {
 	return haveBun(inUseLocked())
 }
 
+// bunOutgrown is whether the Buns magpie downloaded here are all older
+// than it runs now: a magpie update raised BunVersion past them, and
+// nothing has downloaded the new one yet. HasBun is false then too, but
+// unlike on a machine that never had a Bun, plugins ran here before the
+// update, so the one that replaces theirs is downloaded without asking.
+func bunOutgrown() bool {
+	if os.Getenv("MAGPIE_BUN") != "" {
+		return false
+	}
+	bunMu.Lock()
+	defer bunMu.Unlock()
+	if haveBun(inUseLocked()) {
+		return false
+	}
+	es, _ := os.ReadDir(bunRoot())
+	for _, e := range es {
+		if v := e.Name(); e.IsDir() && bunVersionRe.MatchString(v) && update.Newer(BunVersion, v) && haveBun(v) {
+			return true
+		}
+	}
+	return false
+}
+
 func downloadBun(ctx context.Context, version, exe string) error {
 	target, err := bunTarget()
 	if err != nil {
@@ -343,24 +370,31 @@ func downloadBun(ctx context.Context, version, exe string) error {
 	if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
 		return err
 	}
-	zf, err := os.CreateTemp(filepath.Dir(exe), ".bun-*.zip")
+	zf, lasting, err := openBunZip(filepath.Dir(exe), target)
 	if err != nil {
 		return err
 	}
+	keep := false
 	defer func() {
+		if keep {
+			zf.Close()
+			return
+		}
+		// before it is let go, so that no other magpie takes it up; Windows
+		// removes no open file
+		if os.Remove(zf.Name()) != nil {
+			zf.Close()
+			os.Remove(zf.Name())
+			return
+		}
 		zf.Close()
-		os.Remove(zf.Name())
 	}()
-	n, err := getURLTo(ctx, base+target+".zip", 200<<20, zf)
+	n, err := bunZip(ctx, base+target+".zip", want, zf)
 	if err != nil {
+		if fi, serr := zf.Stat(); lasting && serr == nil && fi.Size() > 0 && !errors.Is(err, errBunSum) {
+			keep = true
+		}
 		return err
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, io.NewSectionReader(zf, 0, n)); err != nil {
-		return err
-	}
-	if hex.EncodeToString(h.Sum(nil)) != want {
-		return errors.New("the download's checksum doesn't match the release's")
 	}
 	zr, err := zip.NewReader(zf, n)
 	if err != nil {
@@ -393,6 +427,119 @@ func downloadBun(ctx context.Context, version, exe string) error {
 	return fmt.Errorf("%s.zip has no %s", target, bunExe())
 }
 
+// openBunZip opens the file the zip of Bun's build target is fetched into,
+// in dir. It has one name for each build, so what a download that broke
+// off brought is gone on from by the next (lasting): a 60 MB zip over
+// 35 KB/s that went silent began again from nothing each time
+// (wangrognjie, #11615). The one fetching into it holds its lock, which
+// ends with its process; while another magpie does, or where files can't
+// be locked, it is a new file for this download alone.
+func openBunZip(dir, target string) (f *os.File, lasting bool, err error) {
+	path := filepath.Join(dir, "."+target+".zip")
+	for range 3 {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			break
+		}
+		if ok, err := filelock.TryLock(f); err != nil || !ok {
+			f.Close()
+			break
+		}
+		// whoever held it may be done, and have taken it away, since it
+		// was opened here
+		mine, err1 := f.Stat()
+		now, err2 := os.Stat(path)
+		if err1 == nil && err2 == nil && os.SameFile(mine, now) {
+			return f, true, nil
+		}
+		f.Close()
+	}
+	f, err = os.CreateTemp(dir, ".bun-*.zip")
+	return f, false, err
+}
+
+// errBunSum is a whole download that isn't the release's.
+var errBunSum = errors.New("the download's checksum doesn't match the release's")
+
+// bunZip has f hold the zip at url, whose SHA-256 is want, going on from
+// what an earlier download left in f, and says how long it is. One put
+// together from several answers that isn't want is fetched once more,
+// whole: what was kept may not have been this file's.
+func bunZip(ctx context.Context, url, want string, f *os.File) (int64, error) {
+	sum := func(n int64) (bool, error) {
+		h := sha256.New()
+		if _, err := io.Copy(h, io.NewSectionReader(f, 0, n)); err != nil {
+			return false, err
+		}
+		return hex.EncodeToString(h.Sum(nil)) == want, nil
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if had := fi.Size(); had > 0 {
+		// all of it, when magpie ended before it was unpacked
+		if ok, err := sum(had); err != nil || ok {
+			return had, err
+		}
+		log.Printf("plugins: going on with Bun's download from %.1f MB", float64(had)/(1<<20))
+	}
+	for again := false; ; again = true {
+		n, pieced, err := getURLTo(ctx, url, 200<<20, f)
+		if err != nil {
+			return 0, err
+		}
+		ok, err := sum(n)
+		if err != nil || ok {
+			return n, err
+		}
+		if !pieced || again {
+			return 0, errBunSum
+		}
+		if err := f.Truncate(0); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// bunLeft and bunZipLeft are how long ago a file of a Bun download was last
+// written to be taken for left behind: one only its own download uses, and
+// the zip the next one goes on from (openBunZip).
+const (
+	bunLeft    = time.Hour
+	bunZipLeft = 7 * 24 * time.Hour
+)
+
+// sweepBunZips takes out what downloads of Bun left: zips of a magpie that
+// was killed, whose names nobody asks for again, a Bun unpacked in part,
+// and a zip not gone on with for a week.
+func sweepBunZips() {
+	dirs, _ := os.ReadDir(bunRoot())
+	for _, d := range dirs {
+		if !d.IsDir() || !bunVersionRe.MatchString(d.Name()) {
+			continue
+		}
+		dir := filepath.Join(bunRoot(), d.Name())
+		es, _ := os.ReadDir(dir)
+		for _, e := range es {
+			name := e.Name()
+			id, zipped := strings.CutPrefix(name, ".bun-")
+			id, isZip := strings.CutSuffix(id, ".zip")
+			left := bunLeft
+			switch {
+			case zipped && isZip && strings.Trim(id, "0123456789") != "":
+				left = bunZipLeft
+			case zipped && isZip, strings.HasSuffix(name, ".part"):
+			default:
+				continue
+			}
+			if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && time.Since(fi.ModTime()) > left {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
+		}
+	}
+}
+
 func getURL(ctx context.Context, url string, limit int64) ([]byte, error) {
 	return getURLFrom(ctx, url, limit, true)
 }
@@ -418,22 +565,98 @@ func getURLFrom(ctx context.Context, url string, limit int64, mirror bool) ([]by
 	return b, err
 }
 
-// getURLTo is getURL into f, written from its start on each try, and
-// the bytes written.
-func getURLTo(ctx context.Context, url string, limit int64, f *os.File) (int64, error) {
+// goOnGain and goOnMost bound how a download that broke off is asked for
+// its rest at once: while each try brings goOnGain more than there ever
+// was, goOnMost times. After them the caller hears of it, and may have
+// another Bun to use (bunFromPath).
+const (
+	goOnGain = 1 << 20
+	goOnMost = 5
+)
+
+// getURLTo is getURL into f, going on from the bytes f has, and says how
+// many f then has, and whether they came in more than one answer. What a
+// failure leaves in f can be gone on from; f is empty after one that says
+// it can't be (too large, or a disk that took no more).
+func getURLTo(ctx context.Context, url string, limit int64, f *os.File) (n int64, pieced bool, err error) {
 	ctx = netproxy.Downloads(ctx)
-	var n int64
-	err := netproxy.AgainOverHTTP1(ctx, func(ctx context.Context) (err error) {
-		if _, err = f.Seek(0, io.SeekStart); err != nil {
+	size := func() int64 {
+		if fi, err := f.Stat(); err == nil {
+			return fi.Size()
+		}
+		return 0
+	}
+	most := size()
+	for try := 0; ; try++ {
+		err = netproxy.AgainOverHTTP1(ctx, func(ctx context.Context) (err error) {
+			pieced, err = getRestOnce(ctx, url, limit, f)
+			return err
+		})
+		n = size()
+		if err == nil || ctx.Err() != nil || try == goOnMost || n < most+goOnGain {
+			return n, pieced, err
+		}
+		log.Printf("plugins: %s broke off at %.1f MB, going on: %v", url, float64(n)/(1<<20), err)
+		most = n
+	}
+}
+
+// getRestOnce asks url for what f doesn't have yet and adds it. goneOn is
+// whether f's first bytes stayed: a server that sends the file whole, or
+// can't go on from there, has f written from its start.
+func getRestOnce(ctx context.Context, url string, limit int64, f *os.File) (goneOn bool, err error) {
+	ctx, w := stall.Start(ctx, downloadStall)
+	defer w.Stop()
+	defer func() { err = w.Err(err) }()
+	have, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return false, err
+	}
+	over := func() error {
+		have = 0
+		if err := f.Truncate(0); err != nil {
 			return err
 		}
-		if err = f.Truncate(0); err != nil {
-			return err
-		}
-		n, err = getURLOnce(ctx, url, limit, true, f)
+		_, err := f.Seek(0, io.SeekStart)
 		return err
-	})
-	return n, err
+	}
+	res, err := askURL(ctx, url, true, have)
+	if err != nil {
+		return false, err
+	}
+	goesOn := res.StatusCode == http.StatusPartialContent && strings.HasPrefix(res.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-", have))
+	if have > 0 && !goesOn && (res.StatusCode == http.StatusPartialContent || res.StatusCode == http.StatusRequestedRangeNotSatisfiable) {
+		// what f has isn't the start of the file there, or the server
+		// doesn't say where its answer starts: once more, whole
+		res.Body.Close()
+		if err := over(); err != nil {
+			return false, err
+		}
+		if res, err = askURL(ctx, url, true, 0); err != nil {
+			return false, err
+		}
+	}
+	defer res.Body.Close()
+	switch {
+	case have > 0 && goesOn:
+	case res.StatusCode == http.StatusOK:
+		if err := over(); err != nil {
+			return false, err
+		}
+	default:
+		return false, fmt.Errorf("%s: %s", url, res.Status)
+	}
+	goneOn = have > 0
+	n, err := io.Copy(f, io.LimitReader(w.Reader(res.Body), limit+1-have))
+	var disk *fs.PathError
+	switch {
+	case err == nil && have+n > limit:
+		err = fmt.Errorf("%s: too large", url)
+	case err == nil || !errors.As(err, &disk):
+		return goneOn, err
+	}
+	_ = over()
+	return false, err
 }
 
 // downloadStall is how long a download from Bun's release waits for its
@@ -447,18 +670,7 @@ func getURLOnce(ctx context.Context, url string, limit int64, mirror bool, to io
 	ctx, w := stall.Start(ctx, downloadStall)
 	defer w.Stop()
 	defer func() { err = w.Err(err) }()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return 0, err
-	}
-	// Bun's newest release is asked of GitHub's API: with the user's
-	// GitHub token, as every request magpie makes to it is (#1942)
-	res, _, err := ghtoken.Do(req, githubAPI, func(r *http.Request) (*http.Response, error) {
-		if mirror {
-			return source.Do(http.DefaultClient, r)
-		}
-		return source.DoOfficial(http.DefaultClient, r)
-	})
+	res, err := askURL(ctx, url, mirror, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -476,12 +688,33 @@ func getURLOnce(ctx context.Context, url string, limit int64, mirror bool, to io
 	return n, nil
 }
 
+// askURL asks for url, from its byte from on.
+func askURL(ctx context.Context, url string, mirror bool, from int64) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if from > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", from))
+	}
+	// Bun's newest release is asked of GitHub's API: with the user's
+	// GitHub token, as every request magpie makes to it is (#1942)
+	res, _, err := ghtoken.Do(req, githubAPI, func(r *http.Request) (*http.Response, error) {
+		if mirror {
+			return source.Do(http.DefaultClient, r)
+		}
+		return source.DoOfficial(http.DefaultClient, r)
+	})
+	return res, err
+}
+
 // bunCommand runs bun with args in dir, the environment's proxy settings
 // passed on (a SOCKS5 one bridged, as Bun can't use it: #1409), the roots
 // the system trusts added to Bun's (caEnv), and the npm registry in use
 // where bun wouldn't find it itself (registryEnv): one set in magpie, the
 // login shell's, or npm's registry in China with the 「国内镜像」 switch on
 // (its packages are npm's own, checked against the integrity npm gave).
+// One that downloads gives up on a server that says nothing (silenceEnv).
 var bunCommand = func(ctx context.Context, bun, dir string, args ...string) *exec.Cmd {
 	cmd := command(ctx, bun, args...)
 	cmd.Dir = dir
@@ -491,6 +724,11 @@ var bunCommand = func(ctx context.Context, bun, dir string, args ...string) *exe
 	e := dlEnv()
 	if len(args) > 0 && args[0] == "run" {
 		e = env()
+	} else {
+		e = append(e, silenceEnv(e)...)
+		// one stopped takes the git clone it runs with it, and what that
+		// had of the repository
+		proc.EndWithChildren(cmd, dropClones)
 	}
 	cmd.Env = append(netproxy.EnvForBun(e), "BUN_INSTALL_CACHE_DIR="+installCacheDir())
 	cmd.Env = append(cmd.Env, caEnv(cmd.Env, dir)...)

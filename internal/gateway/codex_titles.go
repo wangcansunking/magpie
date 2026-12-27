@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
@@ -32,7 +35,7 @@ func codexTitlesTo(h http.Header, body []byte, ours bool, session func() string)
 	if !isTitleKind(requestCallKind(h, requestSessionMetadata(h, body))) {
 		return ""
 	}
-	if to := settings.Shared().CodexTitles; to != "" {
+	if to := settings.Ref().CodexTitles; to != "" {
 		return to
 	}
 	return codexSideTo(body, ours, session)
@@ -89,7 +92,7 @@ func codexDescriptionsTo(h http.Header, body []byte, ours bool, session func() s
 	if !isDescriptionKind(requestCallKind(h, requestSessionMetadata(h, body))) {
 		return ""
 	}
-	if to := settings.Shared().CodexDescriptions; to != "" {
+	if to := settings.Ref().CodexDescriptions; to != "" {
 		return to
 	}
 	// Codex on a magpie model gets no schema upstream (#743), so an empty
@@ -261,7 +264,7 @@ func codexPredictionsTo(h http.Header, body []byte, ours bool, session func() st
 	if !isPredictionKind(requestCallKind(h, requestSessionMetadata(h, body))) {
 		return ""
 	}
-	if to := settings.Shared().CodexPredictions; to != "" {
+	if to := settings.Ref().CodexPredictions; to != "" {
 		return to
 	}
 	// the app asks on the thread's model, but one of Codex's own when the
@@ -321,7 +324,7 @@ func sideTools(ctx context.Context) (keep string, ok bool) {
 // to its sign-in is sent as Codex would send it; OpenAI's models answer a
 // title in text with them.
 func sideToolsKept(p provider.Provider, in http.Header, model string) bool {
-	return liteKept(p, provider.Responses, fromCodex(in), model)
+	return liteKept(p, provider.Responses, codexSentTurn(p, in), model)
 }
 
 // codexSideBody is body, one of Codex's hidden side turns, offering only
@@ -340,7 +343,7 @@ func codexSideBody(body []byte, keep string) []byte {
 		return body
 	}
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return body
 	}
 	offered := false
@@ -348,7 +351,7 @@ func codexSideBody(body []byte, keep string) []byte {
 	have := map[string]bool{}
 	take := func(raw json.RawMessage) {
 		var all []json.RawMessage
-		if json.Unmarshal(raw, &all) != nil {
+		if decodePart(raw, &all, shareRaw) != nil {
 			return
 		}
 		for _, t := range all {
@@ -358,7 +361,7 @@ func codexSideBody(body []byte, keep string) []byte {
 				Name  string            `json:"name"`
 				Tools []json.RawMessage `json:"tools"`
 			}
-			if keep == "" || json.Unmarshal(t, &tool) != nil {
+			if keep == "" || decodePart(t, &tool, shareRaw) != nil {
 				continue
 			}
 			nested := []json.RawMessage{t}
@@ -373,7 +376,7 @@ func codexSideBody(body []byte, keep string) []byte {
 					Type string `json:"type"`
 					Name string `json:"name"`
 				}
-				if json.Unmarshal(n, &fn) == nil && fn.Type == "function" && fn.Name == keep && !have[fn.Name] {
+				if decodePart(n, &fn, shareRaw) == nil && fn.Type == "function" && fn.Name == keep && !have[fn.Name] {
 					have[fn.Name] = true
 					kept = append(kept, n)
 				}
@@ -385,14 +388,14 @@ func codexSideBody(body []byte, keep string) []byte {
 	}
 	if raw, ok := q["input"]; ok {
 		var items []json.RawMessage
-		if json.Unmarshal(raw, &items) == nil {
+		if decodePart(raw, &items, shareRaw) == nil {
 			out := make([]json.RawMessage, 0, len(items))
 			for _, it := range items {
 				var item struct {
 					Type  string          `json:"type"`
 					Tools json.RawMessage `json:"tools"`
 				}
-				if json.Unmarshal(it, &item) == nil && item.Type == additionalToolsItem {
+				if decodePart(it, &item, shareRaw) == nil && item.Type == additionalToolsItem {
 					offered = true
 					take(item.Tools)
 					continue
@@ -444,7 +447,7 @@ func (s *Server) codexTitle(w http.ResponseWriter, r *http.Request, body []byte,
 	ctx := context.WithValue(r.Context(), titleCheckKey{}, check)
 	ctx = context.WithValue(ctx, titleShapeKey{}, &shape)
 	ctx = withSideTools(ctx, codexTitleTool)
-	if to == settings.Shared().CodexTitles {
+	if to == settings.Ref().CodexTitles {
 		// the model picked for titles in magpie's settings, not by the
 		// caller's key (#882)
 		ctx = magpieChose(ctx)
@@ -577,7 +580,7 @@ func (s *Server) codexPrediction(w http.ResponseWriter, r *http.Request, body []
 		return
 	}
 	body, _ = codexInput(body, true)
-	rec := &recorder{header: http.Header{}, status: 200}
+	reqBody := codexSideEffort(withModel(body, to), to)
 	check := func(reply string) string {
 		if res, err := compactReply([]byte(reply)); err == nil {
 			if !object {
@@ -591,10 +594,52 @@ func (s *Server) codexPrediction(w http.ResponseWriter, r *http.Request, body []
 		return ""
 	}
 	ctx := withSideTools(context.WithValue(r.Context(), titleCheckKey{}, check), "")
-	if to == settings.Shared().CodexPredictions {
+	if to == settings.Ref().CodexPredictions {
 		ctx = magpieChose(ctx)
 	}
-	s.serve(rec, r.WithContext(ctx), provider.Responses, codexSideEffort(withModel(body, to), to))
+	ask := func(b []byte) (*recorder, compactResult, error) {
+		rec := &recorder{header: http.Header{}, status: 200}
+		s.serve(rec, r.WithContext(ctx), provider.Responses, b)
+		if rec.status >= 400 {
+			return rec, compactResult{}, nil
+		}
+		res, err := compactReply(rec.body.Bytes())
+		return rec, res, err
+	}
+	rec, res, err := ask(reqBody)
+	if predictionInputRefused(rec, err) {
+		// A provider that rejects Codex's forked Responses input items
+		// (e.g. Command Code Plan's sanitized "invalid_request_error, param:
+		// input", #10829) gets one retry with the conversation flattened into
+		// plain-text user messages; if it still refuses the input, return no
+		// prediction so the composer stays quiet instead of surfacing a 400.
+		who, msg := compactFailure(reqBody, rec)
+		if err != nil {
+			msg = err.Error()
+		}
+		retried := false
+		if plain, ok := plainPrediction(reqBody); ok {
+			retried = true
+			log.Printf("codex prediction: %s answered %d (%s); asking again with the conversation as text", who, rec.status, msg)
+			rec, res, err = ask(plain)
+		}
+		if predictionInputRefused(rec, err) || (retried && badRequest(rec.status)) {
+			again := msg
+			if err != nil {
+				again = err.Error()
+			} else if rec.status >= 400 {
+				_, again = compactFailure(reqBody, rec)
+			}
+			log.Printf("codex prediction: %s refused the input (%d: %s); answering with no prediction", who, rec.status, again)
+			id := fmt.Sprintf("resp_magpie_%d", time.Now().UnixNano())
+			var out []any
+			if object {
+				out = []any{predictionItem(id, noSuggestion)}
+			}
+			writeTitleReply(w, id, out, nil)
+			return
+		}
+	}
 	if rec.status >= 400 {
 		for k, vs := range rec.header {
 			w.Header()[k] = vs
@@ -603,7 +648,6 @@ func (s *Server) codexPrediction(w http.ResponseWriter, r *http.Request, body []
 		w.Write(rec.body.Bytes())
 		return
 	}
-	res, err := compactReply(rec.body.Bytes())
 	if err != nil {
 		writeError(w, provider.Responses, 502, "prediction: "+err.Error())
 		return
@@ -622,6 +666,153 @@ func (s *Server) codexPrediction(w http.ResponseWriter, r *http.Request, body []
 	}
 	p, _ := predictionJSON(messageText(res))
 	writeTitleReply(w, id, []any{predictionItem(id, p)}, res.Usage)
+}
+
+// plainPredictionMax bounds the conversation history text carried in a
+// plain-text composer_predictions fallback; the oldest turns are dropped.
+const plainPredictionMax = 64_000
+
+// predictionInputParamWords matches sanitized or wrapped error messages naming
+// Responses' input parameter (e.g. Command Code Plan's "The provider rejected
+// this request (type: invalid_request_error, param: input).", #10829).
+var predictionInputParamWords = lazyre.New(`(?i)(?:"param"|\bparam)\s*[:=]\s*['"]?input(?:\[\d+\]|\.[A-Za-z0-9_.-]+)?['"]?(?:[\s,)}\]]|$)`)
+
+// predictionInputRefused reports whether a composer_predictions upstream reply
+// rejected the request over its input items or shape, rather than an auth,
+// quota, or server failure (#10829).
+func predictionInputRefused(rec *recorder, err error) bool {
+	if inputKindRefused(rec, err) || roleRefused(rec, err) || itemNotFound(rec) || summaryTooLarge(rec) {
+		return true
+	}
+	b := rec.body.Bytes()
+	if refusesInput(rec.status, b) {
+		return true
+	}
+	switch rec.status {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusBadGateway:
+	default:
+		if err == nil || rec.status >= 400 {
+			return false
+		}
+	}
+	if predictionInputParamWords.Match(b) {
+		return true
+	}
+	return err != nil && predictionInputParamWords.MatchString(err.Error())
+}
+
+func isMinimalUserMessage(it map[string]any) bool {
+	if len(it) > 3 {
+		return false
+	}
+	for k := range it {
+		if k != "type" && k != "role" && k != "content" {
+			return false
+		}
+	}
+	if typ, _ := it["type"].(string); typ != "message" {
+		return false
+	}
+	if role, _ := it["role"].(string); role != "user" {
+		return false
+	}
+	parts, ok := it["content"].([]any)
+	if !ok || len(parts) != 1 {
+		return false
+	}
+	p, ok := parts[0].(map[string]any)
+	if !ok || len(p) != 2 {
+		return false
+	}
+	typ, _ := p["type"].(string)
+	_, hasText := p["text"].(string)
+	return typ == "input_text" && hasText
+}
+
+// plainPrediction rewrites a composer_predictions request so the forked
+// conversation history becomes a single plain-text user message followed by
+// the prediction prompt as a user message, with previous_response_id removed.
+// Returns (body, false) when the request is already minimal plain text or
+// cannot be rewritten.
+func plainPrediction(body []byte) ([]byte, bool) {
+	q, items := compactItems(body)
+	if q == nil {
+		return body, false
+	}
+	_, hasPrev := q["previous_response_id"]
+	if len(items) == 0 {
+		if !hasPrev {
+			return body, false
+		}
+		delete(q, "previous_response_id")
+		nb, err := marshalJSON(q)
+		if err != nil {
+			return body, false
+		}
+		return nb, true
+	}
+	if !hasPrev && len(items) == 1 && isMinimalUserMessage(items[0]) {
+		return body, false
+	}
+	lastUser := -1
+	for i := len(items) - 1; i >= 0; i-- {
+		typ, _ := items[i]["type"].(string)
+		role, text := itemText(items[i])
+		if (typ == "" || typ == "message") && role == "user" && strings.TrimSpace(text) != "" {
+			lastUser = i
+			break
+		}
+	}
+	histEnd := lastUser
+	if histEnd < 0 {
+		histEnd = len(items)
+	}
+	var hist strings.Builder
+	for _, it := range items[:histEnd] {
+		role, text := itemText(it)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		fmt.Fprintf(&hist, "[%s]\n%s\n\n", role, text)
+	}
+	var promptParts []string
+	if lastUser >= 0 {
+		for _, it := range items[lastUser:] {
+			typ, _ := it["type"].(string)
+			if typ != "" && typ != "message" {
+				continue
+			}
+			_, text := itemText(it)
+			if strings.TrimSpace(text) != "" {
+				promptParts = append(promptParts, text)
+			}
+		}
+	}
+	prompt := strings.Join(promptParts, "\n\n")
+	var out []map[string]any
+	if t := hist.String(); t != "" {
+		if len(t) > plainPredictionMax {
+			i := len(t) - plainPredictionMax
+			for i < len(t) && !utf8.RuneStart(t[i]) {
+				i++
+			}
+			t = "…\n" + t[i:]
+		}
+		out = append(out, userMessage("This is the conversation so far:\n\n"+t))
+	}
+	if prompt != "" {
+		out = append(out, userMessage(prompt))
+	}
+	if len(out) == 0 {
+		return body, false
+	}
+	q["input"], _ = json.Marshal(out)
+	delete(q, "previous_response_id")
+	nb, err := marshalJSON(q)
+	if err != nil {
+		return body, false
+	}
+	return nb, true
 }
 
 // predictionWantsObject is whether a composer_predictions request asks
@@ -647,23 +838,31 @@ func predictionWantsObject(body []byte) bool {
 		} `json:"text"`
 		Input json.RawMessage `json:"input"`
 	}
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return true
 	}
 	if _, ok := q.Text.Format.Schema.Properties["suggestion"]; ok {
 		return true
 	}
-	var items []map[string]any
-	if json.Unmarshal(q.Input, &items) != nil {
+	var items []json.RawMessage
+	objects := decodePart(q.Input, &items, shareRaw) == nil
+	for _, it := range items {
+		objects = objects && (it[0] == '{' || it[0] == 'n')
+	}
+	if !objects {
 		var one string
 		if json.Unmarshal(q.Input, &one) == nil {
 			return strings.Contains(one, `"suggestion"`)
 		}
 		return true
 	}
-	for i := len(items) - 1; i >= 0; i-- {
-		typ, _ := items[i]["type"].(string)
-		role, text := itemText(items[i])
+	for _, raw := range slices.Backward(items) {
+		var it map[string]any
+		if json.Unmarshal(raw, &it) != nil {
+			return true
+		}
+		typ, _ := it["type"].(string)
+		role, text := itemText(it)
 		if (typ != "" && typ != "message") || (role != "user" && role != "developer" && role != "system") {
 			break
 		}
@@ -1015,7 +1214,7 @@ func titleShapeOf(body []byte) titleShape {
 			} `json:"format"`
 		} `json:"text"`
 	}
-	json.Unmarshal(body, &q)
+	decodeJSONView(body, &q)
 	return q.Text.Format.Schema
 }
 

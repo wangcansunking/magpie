@@ -15,6 +15,8 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
+const reader = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -107,14 +109,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           };
           const tested = async () => {
             const n = asks.length;
-            await ed.locator(".eps").getByRole("button", { name: w.test, exact: true }).click();
+            await reader.press(page, ed.locator(".eps").getByRole("button", { name: w.test, exact: true }));
             for (let i = 0; i < 50 && asks.length === n; i++) await page.waitForTimeout(50);
             assert.equal(asks.length, n + 1, "a Test asked");
             return asks.at(-1);
           };
 
           // added: shown at once, Server address its label, above the key
-          await page.locator("#addProvider").click();
+          await openAdd(page);
           await page.locator("#addSheet .tile .n", { hasText: /^Ollama$/ }).click();
           await ed.locator(".ehead b", { hasText: "Ollama" }).waitFor();
           assert.equal(await shown(), true, "shown when added, nothing to open");
@@ -246,7 +248,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert.equal(s.chat, "http://localhost:1234/v1");
 
           // added with no address: no URLs, the gateway takes the preset's
-          await page.locator("#addProvider").click();
+          await openAdd(page);
           await page.locator("#addSheet .tile .n", { hasText: /^Ollama$/ }).click();
           await ed.locator(".ehead b", { hasText: "Ollama" }).waitFor();
           s = await press(w.add);
@@ -254,7 +256,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert(!s.chat && !s.anthropic && !s.responses && !("address" in s), JSON.stringify(s));
 
           // a vendor's preset has no address
-          await page.locator("#addProvider").click();
+          await openAdd(page);
           await page.locator("#addSheet .tile .n", { hasText: /^OpenAI$/ }).click();
           await ed.locator(".ehead b", { hasText: "OpenAI" }).waitFor();
           assert.equal(await address.count(), 0);

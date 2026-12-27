@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/applog"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/pii/guard"
 	"github.com/yetone/magpie/internal/redact"
 )
@@ -188,7 +189,7 @@ var guardLoading sync.Mutex
 var guardBackend = &backend{
 	turn:     guardTurn,
 	waiting:  new(atomic.Int32),
-	cache:    newLRU(20000),
+	cache:    newLRU(foundMax),
 	disk:     new(diskState),
 	path:     func() string { return filepath.Join(guardRoot(), "found-"+guardRev[:12]+".bin") },
 	classify: guardClassify,
@@ -368,7 +369,7 @@ func guardHeldBack() error {
 	if gsrv.lastErr == nil || !time.Now().Before(gsrv.retryAt) {
 		return nil
 	}
-	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings › Privacy",
+	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings › Privacy & Security",
 		gsrv.lastErr, time.Until(gsrv.retryAt).Round(time.Second))
 }
 
@@ -452,5 +453,6 @@ func (g guardModel) Remove() error {
 	gdl.mu.Lock()
 	gdl.err = ""
 	gdl.mu.Unlock()
+	defer filememo.Again()
 	return os.RemoveAll(guardRoot())
 }

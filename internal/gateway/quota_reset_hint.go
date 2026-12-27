@@ -15,7 +15,7 @@ func quotaResetBack(now time.Time, pools ...[]candidate) time.Time {
 	var back time.Time
 	for _, cs := range pools {
 		for _, c := range cs {
-			r, ok := restingOf(c)
+			r, ok := c.resting()
 			if !ok || r.Why != failQuota && r.Why != failCredit || !quotaStatus(r.Status) || r.there || r.first || !r.askAt.IsZero() || !r.Until.After(now) {
 				return time.Time{}
 			}
@@ -48,7 +48,7 @@ func cappedQuotaResetBack(ws []Weighed, now time.Time) time.Time {
 		if w.Barred || w.Held || w.StandIn {
 			continue
 		}
-		if w.Capped == 0 || w.Unread != "" || w.SpendCap > 0 || w.CapBack == nil || !w.CapBack.After(now) {
+		if w.Capped == 0 || w.Unread != "" || w.SpendCap > 0 || w.Budget || w.CapBack == nil || !w.CapBack.After(now) {
 			return time.Time{}
 		}
 		if back.IsZero() || w.CapBack.Before(back) {

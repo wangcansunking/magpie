@@ -22,6 +22,7 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/gatewaymode"
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/profile"
@@ -89,6 +90,8 @@ type picker struct {
 	// toggle, when set, is what enter does instead of onPick: it changes
 	// the item and the list stays open, with its items anew.
 	toggle func(string) (items []agent.Option, done string, ok bool)
+	// read, on a list to read: enter only goes back, and isn't offered
+	read bool
 	// refetch, on a provider's models, asks its vendor for the list again
 	// (ctrl+r): a free model list changes often (#2113)
 	refetch func() tea.Cmd
@@ -135,11 +138,13 @@ type model struct {
 	period    usage.Period
 	sum       usage.Summary
 	direct    usage.Summary                // the agents' own calls, read from their session files
+	unread    *usage.LogFault              // why the usage log couldn't be read for the two, nil when it could
 	quotas    []provider.SubscriptionQuota // nil while the vendors are asked
 	qasked    bool                         // quotas were asked for
 	qaskedAt  time.Time                    // when they were last asked for (an asked read)
 	qgen      int                          // the quotas load the page waits for
 	qtries    int                          // that load's asks again while a read was under way
+	qsentAt   time.Time                    // when the last load went out, asked or not
 	qleft     bool                         // windows read as what is left, not what is used
 	sstats    sessions.Stats               // the sessions' usage in the range picked
 	srange    int                          // in sessRanges
@@ -154,6 +159,10 @@ type model struct {
 	libView   *library.View
 	libAgents []library.AgentView
 	libErr    string
+	// what the check found in the rows, as last read, and which reading
+	// of it is the one waited for
+	libFound map[string]map[string]library.ScanSummary
+	libAsk   int
 }
 
 type flashMsg struct {
@@ -174,11 +183,17 @@ func Run(ready func()) error {
 		ready()
 	}
 	ctx, stop := context.WithCancel(context.Background())
+	// a reading made here while another magpie serves is told to that
+	// one, where its rests are (gateway.ToldPath)
+	gateway.TellOwner()
 	wait := serveGateway(ctx)
 	halt := func() { stop(); wait() }
 	serving.Store(&halt)
 	defer serving.Store(nil)
-	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	stopLooking := lookForQuotas(p)
+	_, err := p.Run()
+	stopLooking()
 	served := gw.here.Load()
 	stop()
 	wait()
@@ -227,7 +242,7 @@ var Gateway atomic.Bool
 // gatewayOn says whether the terminal is in gateway mode, decided as
 // magpie web's page is; a test's own.
 var gatewayOn = func() bool {
-	on, _ := gatewaymode.Decide(Gateway.Load(), gatewaymode.InContainer, gatewaymode.AgentsHere)
+	on, _ := gatewaymode.Decide(Gateway.Load(), gatewaymode.ContainerApp, gatewaymode.AgentsHere)
 	return on
 }
 
@@ -257,7 +272,7 @@ func (m *model) reload() {
 			m.gsel = clamp(m.gsel, len(g.Members)+len(g.Rules))
 		}
 	case pageUsage:
-		m.sum, m.direct = usage.Summaries(m.period)
+		m.reloadUsage()
 	case pageSessions:
 		m.reloadSessions()
 	case pageLibrary:
@@ -277,6 +292,9 @@ func (m *model) goTo(p page) tea.Cmd {
 		// opened: an asked read, or what is kept within quotasOpenGap of
 		// the last ask (going to another page and back)
 		return m.loadQuotas(!m.qasked || time.Since(m.qaskedAt) >= quotasOpenGap)
+	}
+	if p == pageLibrary {
+		return m.checkLibrary()
 	}
 	return nil
 }
@@ -305,7 +323,7 @@ func (m model) Init() tea.Cmd {
 type modelsMsg struct{ missing bool }
 
 func fetchModelsCmd() tea.Msg {
-	return modelsMsg{missing: provider.FetchNew(20 * time.Second)}
+	return modelsMsg{missing: provider.FetchNewAtStart(20 * time.Second)}
 }
 
 // modelsRetry is how long the terminal waits to ask again for a list it
@@ -349,6 +367,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// and a picker of models open shows what was done to them (a list
 		// fetched again from it)
 		m.modelsChanged()
+		if m.page == pageLibrary {
+			return m, m.checkLibrary() // a skill may have come or changed
+		}
+		return m, nil
+	case libFoundMsg:
+		m.gotLibFound(msg)
+		return m, nil
+	case libReportMsg:
+		m.openReport(msg)
 		return m, nil
 	case balanceMsg:
 		m.bal = msg
@@ -358,6 +385,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case quotaMsg:
 		return m, m.gotQuotas(msg)
+	case quotaTickMsg:
+		return m, m.quotasDue()
 	case cardActionMsg:
 		m.flash, m.flashOK = msg.text, msg.ok
 		// the card shows what the action did: read again (the plugin's
@@ -437,6 +466,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if msg.String() == "r" {
 					m.reload()
 					m.flash, m.flashOK = tr("reloaded"), true
+					if m.page == pageLibrary {
+						return m, m.checkLibrary()
+					}
 					if m.page == pageUsage {
 						m.quotas = nil
 						// every account read again, a saved Claude
@@ -581,6 +613,11 @@ func (m *model) openFieldPicker() {
 			}
 		},
 	}
+	// a field typed in (Codex's account name) has no list to wait for
+	if f.Options == nil {
+		m.pk.input = newInput(tr("type a value, then enter"))
+		m.pk.empty = ""
+	}
 	m.pk.refilter()
 	m.mode = modePick
 	m.back = modeList
@@ -620,7 +657,7 @@ func (m *model) openProfiles() {
 				for _, line := range profile.Report(a) {
 					text += " · " + line
 				}
-				return flashMsg{text: text, ok: a.Library == nil || len(a.Library.Problems) == 0}
+				return flashMsg{text: text, ok: a.Library == nil || len(library.Failed(a.Library.Problems)) == 0}
 			}
 		},
 		onDel: func(n string) tea.Cmd {
@@ -894,13 +931,13 @@ func (m model) View() string {
 		switch m.page {
 		case pageProviders:
 			body = m.viewProviders()
-			footer = hints("↑↓", "provider", "↵", "models", "e", "key", "w", "address", "g", "quota groups", "a", "add", "f", "family", "u", "list/groups only", "o", "on/off", "m", "fetch models", "t", "test", "b", "balances", "d", "remove", m.pagesKeys(), "pages")
+			footer = hints("↑↓", "provider", "↵", "models", "e", "key", "w", "address", "g", "quota groups", "a", "add", "f", "family", "u", "agents' lists", "l", "rests", "o", "on/off", "m", "fetch models", "t", "test", "b", "balances", "d", "remove", m.pagesKeys(), "pages")
 		case pageGroups:
 			body = m.viewGroups()
 			footer = hints("↑↓", "group", "↵", "open", "n", "new", "o", "routing", "d", "remove", "u", "bring back", m.pagesKeys(), "pages", "q", "quit")
 		case pageLibrary:
 			body = m.viewLibrary()
-			footer = hints("↑↓", "item", "↵", "agents", "a", "add", "e", "edit", "u", "update skill", "i", "bring in", "d", "remove", "s", "sync", "r", "reload", m.pagesKeys(), "pages", "q", "quit")
+			footer = hints("↑↓", "item", "↵", "agents", "a", "add", "e", "edit", "u", "update skill", "c", "check", "i", "bring in", "d", "remove", "s", "sync", "r", "reload", m.pagesKeys(), "pages", "q", "quit")
 		case pageSessions:
 			body = m.viewSessions()
 			if m.sstat {
@@ -932,6 +969,8 @@ func (m model) View() string {
 			footer = hints("↑↓", "move", "↵", "on / off", "ctrl+r", "fetch models again", "esc", "back")
 		case m.pk.toggle != nil:
 			footer = hints("↑↓", "move", "↵", "on / off", "esc", "back")
+		case m.pk.read:
+			footer = hints("↑↓", "move", "esc", "back")
 		default:
 			footer = hints("↑↓", "move", "↵", "select", "esc", "back")
 		}

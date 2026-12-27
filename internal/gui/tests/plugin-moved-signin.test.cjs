@@ -10,6 +10,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -64,7 +65,7 @@ function server(lang, asked) {
 
 const L = {
   en: { subs: "Subscriptions", plugins: "From plugins", anyway: "Sign in anyway", key: "Use an API key instead…", again: "Try again", single: "keeps one account", signedIn: "Signed in ·" },
-  zh: { subs: "订阅", plugins: "来自插件", anyway: "仍然登录", key: "改用 API Key…", again: "重试", single: "只保存一个账号", signedIn: "已登录 ·" },
+  zh: { subs: "订阅", plugins: "来自插件", anyway: "仍然登录", key: "改用 API 密钥…", again: "重试", single: "只保存一个账号", signedIn: "已登录 ·" },
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -81,7 +82,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, asked));
         await page.goto("http://magpie.test/?view=providers");
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         const sheet = page.locator("#addSheet");
         await sheet.locator(".kind b", { hasText: w.subs }).waitFor();
         // under Subscriptions, where they were, and nowhere else
@@ -104,11 +105,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await count.textContent(), "2");
         assert.ok(!(await cursor.getAttribute("title")).includes(w.signedIn), "Cursor reads as keeping one account");
 
-        // ZCode: the site, then that site's way, no picker; tried again,
-        // the same way. A plugin before 0.1.76 has no Z.ai China way, so
-        // its site isn't offered (it would sign in to Z.ai's)
+        // ZCode: warned (a Start Plan was suspended, 12-19), the site, then
+        // that site's way, no picker; tried again, the same way. A plugin
+        // before 0.1.76 has no Z.ai China way, so its site isn't offered
+        // (it would sign in to Z.ai's)
         const box = sheet.locator(".signing");
-        await sheet.locator('.tile[data-pick="ZCode"]').click();
+        await sheet.locator('.tile[data-pick="ZCode"] .n').click();
+        await box.locator("button", { hasText: w.anyway }).click();
         await box.locator('button[data-site="bigmodel"]').waitFor();
         assert.deepEqual(await box.locator("button[data-site]").evaluateAll((bs) => bs.map((b) => b.dataset.site)), ["zai", "bigmodel"]);
         await box.locator('button[data-site="bigmodel"]').click();

@@ -35,16 +35,16 @@ func ParseSocket(v string) (string, bool) {
 }
 
 // SocketMode is how p's Responses turns go: SocketAuto, SocketOn, or ""
-// for HTTP alone. A Socket the user set is kept; unset, a provider at an
-// https Responses URL is auto (SocketByDefault): OpenAI's own API, as
-// Codex's built-in OpenAI provider speaks its WebSocket mode to it
-// (supports_websockets in codex-rs's create_openai_provider), and a relay
-// too. There a conversation's next turn goes as its new input after
-// previous_response_id, even with store false, where HTTP sends the whole
-// conversation every turn (KawaiiZapic on X). A relay is held to more
+// for HTTP alone. A Socket the user set is kept; unset, OpenAI's own API
+// is auto (SocketByDefault), as Codex's built-in OpenAI provider speaks
+// its WebSocket mode to it (supports_websockets in codex-rs's
+// create_openai_provider). There a conversation's next turn goes as its
+// new input after previous_response_id, even with store false, where HTTP
+// sends the whole conversation every turn (KawaiiZapic on X). A relay is
+// HTTP alone unless set (#10309), and one set auto is held to more
 // (SocketRelay): one that refuses the socket is spoken HTTP for hours,
 // and a delta it doesn't answer as one is sent whole.
-func (p Provider) SocketMode() string {
+func (p *Provider) SocketMode() string {
 	if p.AsksWhole() {
 		// its replies are asked whole (StreamOff), which the socket never
 		// gives
@@ -63,10 +63,17 @@ func (p Provider) SocketMode() string {
 }
 
 // SocketByDefault says p's turns go over the Responses WebSocket with
-// Socket unset (SocketMode): ChatGPT or a key's https Responses URL,
-// except another magpie, whose turns go as deltas over HTTP already
-// (remote_delta.go in the gateway), and a plugin's.
-func (p Provider) SocketByDefault() bool {
+// Socket unset (SocketMode): ChatGPT, or a key's provider at OpenAI's own
+// https Responses URL. A relay's (any other host's) go over HTTP unless
+// set (#10309): its socket is a second path through it, which may cache
+// and bill otherwise than its HTTP route. A New API relay that took it
+// reported no cached tokens where its HTTP route did (pdzebkbd0701 on
+// Discord), and in new-api the socket is a channel's own opt-in
+// (responses_websocket_enabled) with one upstream socket per client
+// connection, so what serves it may not be what serves HTTP. A cache
+// miss costs more than the upload the delta saves, and no relay was
+// found to take the delta when relays were given the socket (11-21).
+func (p *Provider) SocketByDefault() bool {
 	if !p.TakesSocket() || p.PluginProvider() != "" || p.IsRemoteMagpie() {
 		return false
 	}
@@ -74,7 +81,7 @@ func (p Provider) SocketByDefault() bool {
 		return true
 	}
 	u, err := url.Parse(strings.TrimSpace(p.Responses))
-	return err == nil && u.Scheme == "https" && u.Host != ""
+	return err == nil && u.Scheme == "https" && openAIHost(u.Host)
 }
 
 // openAIHost says host is OpenAI's own API.
@@ -90,7 +97,7 @@ func openAIHost(host string) bool {
 // a Responses URL (#9074). Another signed-in account or a plugin's provider
 // has its own way there, and Mistral's Responses API has no socket
 // (MistralResponses).
-func (p Provider) TakesSocket() bool {
+func (p *Provider) TakesSocket() bool {
 	return p.ID == "codex" && p.PluginProvider() == "" ||
 		p.Account == nil && p.Responses != "" && !p.IsVertex() && !p.MistralResponses()
 }
@@ -125,7 +132,7 @@ func withSocket(ctx context.Context, p Provider) context.Context {
 	return context.WithValue(ctx, socketKey{}, at)
 }
 
-func (p Provider) socketAt() (socketAt, bool) {
+func (p *Provider) socketAt() (socketAt, bool) {
 	// ChatGPT's turns go to the Codex backend, where SocketTurn reads its
 	// saved socket= (#9074)
 	if p.ID == "codex" {
@@ -204,7 +211,7 @@ func SocketTurn(req *http.Request) (ok, shun bool) {
 // previous_response_id 400 "previous_response_id is not supported" and
 // every turn goes whole (yuushabu_buyinn on X: 129 GB up for 31 GB down).
 // Socket "off" keeps an account's turns on HTTP.
-func (p Provider) copilotSocket() bool {
+func (p *Provider) copilotSocket() bool {
 	return p.Account != nil && p.Account.Agent == "copilot" && p.Socket != SocketOff
 }
 

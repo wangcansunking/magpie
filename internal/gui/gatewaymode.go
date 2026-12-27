@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/gatewaymode"
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/sessions"
@@ -22,16 +23,23 @@ import (
 // what is this machine's agents' (Agents, the Library's other tabs, the settings
 // written into agents' files) and its desktop's (the tray, the Dock, open
 // at login, notifications). It is the browser page's alone: the app's
-// windows show everything whatever it says.
+// windows show everything whatever it says. On by itself for no agent
+// found here ("no-agents"), it keeps the Agents page: a server whose
+// agents aren't installed yet is where they will be, and that page says
+// how to install each (WaiooT on X: magpie web on a cloud server, to take
+// over its agents as the app does, had no Agents page to start from).
 //
 // Settings' choice (settings.GatewayMode, "on" or "off") wins; with none,
 // `magpie web --gateway` turns it on, and so do a magpie web in a
-// container and one with no agent on its machine (a NAS). A container is
-// a gateway whatever is found in it: a CLI a subscription's sign-in
-// installed there (Cursor's cursor-agent, Devin's) is detected as an
-// agent, and the Docker page showed Agents, which can do nothing there
-// (meili145 on X). Settings › General turns it off again, which brings
-// the pages back.
+// container that runs it as its app and one with no agent on its machine
+// (a NAS). Such a container is a gateway whatever is found in it: a CLI a
+// subscription's sign-in installed there (Cursor's cursor-agent, Devin's)
+// is detected as an agent, and the Docker page showed Agents, which can do
+// nothing there (meili145 on X). A container that is a machine someone
+// logs into (an LXC VPS, a cloud server that is a Docker container) is
+// not one (gatewaymode.ContainerApp): the agents installed there decide,
+// as on any server (WaiooT on X). Settings › General turns it off again,
+// which brings the pages back.
 
 // WebGateway is `magpie web --gateway`'s.
 var WebGateway atomic.Bool
@@ -58,19 +66,23 @@ func gatewayMode(web bool) (bool, string) {
 // opened on a server before DSH was installed there kept Agents hidden,
 // while the terminal opened after showed it (sppp on Discord). nil when
 // not web: the app's windows have no gateway mode. found spares the look
-// for agents when the read listed one.
-func stateGatewayMode(web bool, found int) *bool {
+// for agents when the read listed one. why is gatewayMode's, while on:
+// "no-agents" keeps the Agents page, which says how to install one.
+func stateGatewayMode(web bool, found int) (*bool, string) {
 	if !web {
-		return nil
+		return nil, ""
 	}
-	on, _ := gatewaymode.Decide(WebGateway.Load(), containerKept, func() bool { return found > 0 || agentsHere() })
-	return &on
+	on, why := gatewaymode.Decide(WebGateway.Load(), containerKept, func() bool { return found > 0 || agentsHere() })
+	if !on {
+		why = ""
+	}
+	return &on, why
 }
 
 // agentsHere and containerKept are gatewaymode's; a test's own.
 var (
 	agentsHere    = gatewaymode.AgentsHere
-	containerKept = gatewaymode.InContainer
+	containerKept = gatewaymode.ContainerApp
 )
 
 // gatewayModeRoutes: POST /api/settings/gateway-mode {"mode": "on" | "off"
@@ -111,10 +123,7 @@ func gatewayModeRoutes(mux *http.ServeMux) {
 // (agentsHereKept) rather than gatewayMode's own. When its answer turns,
 // what was read under the other answer is dropped (ownTurned).
 func ownSessionsOff() bool {
-	on := false
-	if webPage.Load() {
-		on, _ = gatewaymode.Decide(WebGateway.Load(), containerKept, agentsHereKept)
-	}
+	on := gatewayModeKept()
 	ownTurned(on)
 	return on
 }
@@ -142,20 +151,23 @@ func forgetOwnSessions() {
 
 // agentsHereKept is agentsHere looked at most every half minute: it looks
 // for every agent's files and commands. Another HOME or PATH (a test's
-// sandbox) is looked at afresh.
+// sandbox) is looked at afresh. It is asked on every read of a session
+// (ownSessionsOff), ~50,000 times as the Sessions page warms up: HOME and
+// PATH are compared as they are, since joining them made a copy of PATH
+// each time (44 MB of a warm-up's 613 MB on a test Mac).
 var agentsSeen struct {
 	sync.Mutex
-	at   time.Time
-	on   string // the HOME and PATH it was looked for in
-	here bool
+	at         time.Time
+	home, path string // the HOME and PATH it was looked for in
+	here       bool
 }
 
 func agentsHereKept() bool {
 	agentsSeen.Lock()
 	defer agentsSeen.Unlock()
-	on := os.Getenv("HOME") + "\x00" + os.Getenv("PATH")
-	if agentsSeen.at.IsZero() || agentsSeen.on != on || time.Since(agentsSeen.at) > 30*time.Second {
-		agentsSeen.here, agentsSeen.at, agentsSeen.on = agentsHere(), time.Now(), on
+	home, path := os.Getenv("HOME"), os.Getenv("PATH")
+	if agentsSeen.at.IsZero() || agentsSeen.home != home || agentsSeen.path != path || time.Since(agentsSeen.at) > 30*time.Second {
+		agentsSeen.here, agentsSeen.at, agentsSeen.home, agentsSeen.path = agentsHere(), time.Now(), home, path
 	}
 	return agentsSeen.here
 }
@@ -166,4 +178,19 @@ func init() {
 	// the browser page in gateway mode ticks a skill or the prompts for
 	// no agent: a magpie that uses this one's Library gives them to its own
 	library.NoAgentsShown = func() bool { on, _ := gatewayMode(true); return on }
+	// request content is off by default in gateway mode (TuChuan9527 on
+	// X; gateway/request_text.go)
+	g := gatewayModeKept
+	gateway.InGatewayMode.Store(&g)
+}
+
+// gatewayModeKept is ownSessionsOff without its side effect, for the
+// gateway's request content (gateway.InGatewayMode), asked on each
+// request: settings first, then the look for agents kept a while.
+func gatewayModeKept() bool {
+	if !webPage.Load() {
+		return false
+	}
+	on, _ := gatewaymode.Decide(WebGateway.Load(), containerKept, agentsHereKept)
+	return on
 }

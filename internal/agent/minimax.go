@@ -91,13 +91,15 @@ func miniMaxIn(at place) *Agent { return miniMaxAt(at, at.join(".minimax")) }
 // miniMaxAt is MiniMax Code with its data folder at dir, reaching the
 // gateway as at does.
 func miniMaxAt(at place, dir string) *Agent {
-	writeMiniMaxEntry := func(path string) error { return writeMiniMaxEntryAt(path, at.gw()) }
 	path := filepath.Join(dir, "config.yaml")
 	key := "minimax-code:" + path + ":"
 	get := func(k string) string { v, _ := edit.GetYAML(path, k); return v }
 	onMagpie := func() bool { return strings.HasPrefix(get("defaultModel"), mcodeProvider+"/") }
+	// writeEntry, setDefault and dropEntry are each some of one change's
+	// edits of file, the config in edit.Once
+	writeEntry := func(file string) error { return writeMiniMaxEntryAt(file, at.gw()) }
 	// setDefault sets defaultModel and its variant, taking out each that is ""
-	setDefault := func(model, variant string) error {
+	setDefault := func(file, model, variant string) error {
 		var del []string
 		var kvs []edit.KV
 		for _, kv := range []edit.KV{{Path: "defaultModel", Value: model}, {Path: "defaultModelVariant", Value: variant}} {
@@ -107,19 +109,19 @@ func miniMaxAt(at place, dir string) *Agent {
 				kvs = append(kvs, kv)
 			}
 		}
-		if err := edit.DelYAML(path, del...); err != nil || len(kvs) == 0 {
+		if err := edit.DelYAML(file, del...); err != nil || len(kvs) == 0 {
 			return err
 		}
-		return edit.SetYAML(path, kvs...)
+		return edit.SetYAML(file, kvs...)
 	}
 	// dropEntry takes magpie's entry out, and an empty custom_provider left
 	// where magpie's was the one
-	dropEntry := func() error {
-		if err := edit.DelYAML(path, mcodeEntry); err != nil {
+	dropEntry := func(file string) error {
+		if err := edit.DelYAML(file, mcodeEntry); err != nil {
 			return err
 		}
-		if t, ok := edit.GetYAMLText(path, "custom_provider"); ok && strings.TrimSpace(t) == "{}" {
-			return edit.DelYAML(path, "custom_provider")
+		if t, ok := edit.GetYAMLText(file, "custom_provider"); ok && strings.TrimSpace(t) == "{}" {
+			return edit.DelYAML(file, "custom_provider")
 		}
 		return nil
 	}
@@ -129,8 +131,7 @@ func miniMaxAt(at place, dir string) *Agent {
 	// page leaves it connected, as Kimi Code (yingxianyu on X: a pick of
 	// the user's own turned Kimi Code's switch off by itself)
 	joined := func() bool {
-		_, ok := edit.GetYAMLText(path, mcodeEntry)
-		return ok && get(mcodeEntry+".enabled") != "false"
+		return edit.HasYAML(path, mcodeEntry) && get(mcodeEntry+".enabled") != "false"
 	}
 	return atomic(&Agent{
 		ID: "minimax-code", Name: "MiniMax Code", Icon: "minimax-color", Aliases: []string{"mcode"}, Spelled: prefixed,
@@ -144,13 +145,13 @@ func miniMaxAt(at place, dir string) *Agent {
 			if !joined() || onMagpie() {
 				return nil
 			}
-			return dropEntry()
+			return edit.Once(path, dropEntry)
 		},
 		Sync: func() error {
-			if _, ok := edit.GetYAMLText(path, mcodeEntry); !ok {
+			if !edit.HasYAML(path, mcodeEntry) {
 				return nil
 			}
-			return writeMiniMaxEntry(path)
+			return edit.Once(path, writeEntry)
 		},
 		Notice: func() string {
 			// MiniMax Code Desktop (on this machine; a distro has none)
@@ -174,11 +175,11 @@ func miniMaxAt(at place, dir string) *Agent {
 			if !onMagpie() {
 				return ""
 			}
-			if _, ok := edit.GetYAMLText(path, mcodeEntry); !ok {
-				return "MiniMax Code's " + mcodeEntry + " (config.yaml) is gone, so it no longer reaches magpie"
+			if !edit.HasYAML(path, mcodeEntry) {
+				return keyGone("MiniMax Code", path, mcodeEntry)
 			}
 			if get(mcodeEntry+".enabled") == "false" {
-				return "MiniMax Code's " + mcodeEntry + " (config.yaml) is turned off, so it no longer reaches magpie"
+				return noticeProviderOff.say("agent", "MiniMax Code")
 			}
 			return wiringOff("MiniMax Code", path, func(k string) (string, bool) { return edit.GetYAML(path, mcodeEntry+".options."+k) },
 				"baseURL", at.gw(), "apiKey", at.gwKey())
@@ -200,17 +201,21 @@ func miniMaxAt(at place, dir string) *Agent {
 							key + "defaultModelVariant": get("defaultModelVariant"),
 						})
 					}
-					if err := writeMiniMaxEntry(path); err != nil {
-						return err
-					}
-					// a variant is the last model's ("thinking"), none of magpie's
-					return setDefault(mcodeProvider+"/"+mcodeKey(provider.Flattened(), ref), "")
+					return edit.Once(path, func(file string) error {
+						if err := writeEntry(file); err != nil {
+							return err
+						}
+						// a variant is the last model's ("thinking"), none of magpie's
+						return setDefault(file, mcodeProvider+"/"+mcodeKey(provider.Flattened(), ref), "")
+					})
 				}
 				// the variant goes with the model it was picked for
 				own := v != ""
 				variant := ""
-				if onMagpie() {
-					was, wasVariant := unstash(key+"defaultModel"), unstash(key+"defaultModelVariant")
+				stashed := onMagpie()
+				if stashed {
+					saved := stashShared()
+					was, wasVariant := saved[key+"defaultModel"], saved[key+"defaultModelVariant"]
 					if v == "" {
 						v = was // back to the default the user had
 					}
@@ -221,15 +226,20 @@ func miniMaxAt(at place, dir string) *Agent {
 					// on one of the user's own (Disconnect too): it stays
 					v, variant = get("defaultModel"), get("defaultModelVariant")
 				}
-				if err := setDefault(v, variant); err != nil {
-					return err
-				}
-				if own {
-					// one of the user's own: the default alone moves,
-					// magpie's models stay in /model beside it (joined)
-					return nil
-				}
-				return dropEntry()
+				return onceThen(path, func(file string, then func(func())) error {
+					if stashed {
+						then(func() { forget(key+"defaultModel", key+"defaultModelVariant") })
+					}
+					if err := setDefault(file, v, variant); err != nil {
+						return err
+					}
+					if own {
+						// one of the user's own: the default alone moves,
+						// magpie's models stay in /model beside it (joined)
+						return nil
+					}
+					return dropEntry(file)
+				})
 			},
 			Options: func(cur map[string]string) []Option {
 				return withVia(miniMaxOwnOptions(path, cur["model"]), "minimax-code", magpieID+"/")

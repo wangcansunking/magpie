@@ -38,26 +38,34 @@ import (
 // error for the rest (src/skills.zig, commands.zig validName, egoist/oi
 // 86e93de0). A name the spec takes is one each of them takes.
 var specAgents = map[string]bool{
-	"dsh":    true,
-	"ds-bot": true,
-	"vibe":   true,
-	"droid":  true,
-	"oi":     true,
+	"dsh":         true,
+	"dsh-desktop": true,
+	"ds-bot":      true,
+	"vibe":        true,
+	"droid":       true,
+	"oi":          true,
 }
 
 // specNamed is whether t, or an agent reading the very same folder, drops
 // a skill by a name the spec doesn't take: what that folder is given is
 // one thing for both, or each sync would undo the other's.
 func specNamed(t *Target, sharers []string) bool {
-	if specAgents[t.Agent.ID] {
+	if specAgents[kindOf(t.Agent.ID)] {
 		return true
 	}
 	for _, id := range sharers {
-		if specAgents[id] {
+		if specAgents[kindOf(id)] {
 			return true
 		}
 	}
 	return false
+}
+
+// kindOf is the agent an id is, in a WSL distro too: a twin there takes
+// the names its kind does.
+func kindOf(id string) string {
+	k, _, _ := strings.Cut(id, "@wsl:")
+	return k
 }
 
 // specOK is whether the spec takes n as a skill's name.
@@ -111,6 +119,8 @@ func taggedName(base, name string) string {
 // has no front matter to name it in, is left as it is. Read once for a
 // change.
 func (l *Library) agentNames() map[string]string {
+	l.cacheMu.Lock()
+	defer l.cacheMu.Unlock()
 	if l.specNames != nil {
 		return l.specNames
 	}
@@ -170,10 +180,9 @@ func (l *Library) nameIn(t *Target, sharers []string, name string) string {
 // Gemini, Kimi Code, Qwen, Goose and Alma require a name but accept its
 // spelling, so a missing one takes the library's folder name (#9119).
 // Goose's shared folder is also read by Crush, which requires that match.
+// Each one's twin in a WSL distro does as it does.
 func (l *Library) nameFor(id, name string) string {
-	if strings.HasPrefix(id, "crush@") {
-		id = "crush"
-	}
+	id = kindOf(id)
 	if specAgents[id] {
 		return l.agentNames()[name]
 	}
@@ -183,6 +192,14 @@ func (l *Library) nameFor(id, name string) string {
 		if ok && m.FrontmatterError == "" && hasFront(filepath.Join(skillDir(name), "SKILL.md")) &&
 			(!crushNameOK(m.Name) || !strings.EqualFold(m.Name, crushFolder(name))) {
 			return crushFolder(name)
+		}
+	case "juggler":
+		// a name line that isn't its folder's is a skill Juggler lists with
+		// an error and won't load (jugglerFolder): it names the folder
+		m, ok := readMeta(skillDir(name))
+		if ok && m.FrontmatterError == "" && m.Name != "" && m.Name != jugglerFolder(name) &&
+			hasFront(filepath.Join(skillDir(name), "SKILL.md")) {
+			return jugglerFolder(name)
 		}
 	case "gemini", "kimi", "qwen", "goose", "alma":
 		m, ok := readMeta(skillDir(name))
@@ -209,13 +226,29 @@ func crushFolder(name string) string {
 	return taggedName(specName(name), name)
 }
 
-// skillPath is the agent's entry for the library name, including Crush's
-// matching folder. Applied keeps the library name for edits and removal.
-func skillPath(t *Target, name string) string {
-	if baseID(t) == "crush" {
-		name = crushFolder(name)
+// Juggler lists a skill whose folder's name isn't the spec's, or whose
+// SKILL.md names it otherwise, with an error and won't load it
+// (discoverSkills and ValidSkillName in cmd/juggler/core/skills.go,
+// juggler-ai/juggler v0.8.5): a library name the spec doesn't take gets a
+// folder that it does, tagged as Crush's is.
+func jugglerFolder(name string) string {
+	if specOK(name) {
+		return name
 	}
-	return filepath.Join(t.Skills, name)
+	return taggedName(specName(name), name)
+}
+
+// skillPath is the agent's entry for the library name, including Crush's
+// and Juggler's matching folder, and Hermes's in a category folder
+// (skill_nested.go). Applied keeps the library name for edits and removal.
+func skillPath(t *Target, name string) string {
+	switch baseID(t) {
+	case "crush":
+		name = crushFolder(name)
+	case "juggler":
+		name = jugglerFolder(name)
+	}
+	return skillEntry(t, name)
 }
 
 // hasFront is whether the SKILL.md at p opens with front matter.
@@ -312,48 +345,44 @@ func renameMark(as, from, was string) string {
 // skill it was made from, and the name line the SKILL.md had. named is ""
 // for a copy as the library has it.
 func renamed(p string) (named, from, was string) {
-	b, err := os.ReadFile(filepath.Join(p, marker))
-	if err != nil {
+	m, ok := readCopyMark(p)
+	if !ok {
 		return "", "", ""
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if v, ok := strings.CutPrefix(line, "named "); ok {
-			named = v
-		} else if v, ok := strings.CutPrefix(line, "from "); ok {
-			from = v
-		} else if v, ok := strings.CutPrefix(line, "was "); ok {
-			json.Unmarshal([]byte(v), &was)
-		}
-	}
-	return named, from, was
+	return m.named, m.renFrom, m.was
 }
 
 // copyHolds is whether magpie's copy at p is the library's skill hashed
 // as lib, given under the name as (the library's own for ""), and nothing
 // changed in it since: copyIsFresh for a copy that may be renamed.
 func copyHolds(p, lib, as string, untouched bool) (bool, error) {
-	named, from, _ := renamed(p)
-	if named != as {
+	m, hasMark := readCopyMark(p)
+	return copyHoldsWithMark(p, lib, as, untouched, m, hasMark)
+}
+
+func copyHoldsWithMark(p, lib, as string, untouched bool, m copyMark, hasMark bool) (bool, error) {
+	if m.named != as {
 		return false, nil
 	}
 	if as == "" {
-		return copyIsFresh(p, lib, untouched)
+		return copyIsFreshWithMark(p, lib, untouched, m, hasMark)
 	}
-	h, ok := markedHash(p)
-	if lib == "" || from != lib || !ok {
+	if lib == "" || m.renFrom != lib || !hasMark || m.hash == "" {
 		return false, nil
 	}
-	return copyIsFresh(p, h, untouched)
+	return copyIsFreshWithMark(p, m.hash, untouched, m, hasMark)
 }
 
-// sameAsLibrary is whether magpie's copy at p has the library's skill at
-// lib's files: one renamed (copyInAs) has them while it is as it was
-// made, its name aside.
+// sameAsLibrary reports whether the copy matches what magpie put there
+// or the current library. Creating desktop.ini changes the directory time
+// even though the copy's files still match its mark. A renamed copy can
+// only be compared with its mark, as its name differs from the library's.
 func sameAsLibrary(p, lib string) bool {
+	if h, ok := markedHash(p); ok && hashDir(p) == h {
+		return true
+	}
 	if named, _, _ := renamed(p); named != "" {
-		h, ok := markedHash(p)
-		return ok && hashDir(p) == h
+		return false
 	}
 	return sameTree(p, lib)
 }

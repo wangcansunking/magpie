@@ -7,6 +7,7 @@
 // same way: a path typed as cmd takes it keeps its \ and : (#2685), and a
 // server saved unchanged keeps every argument. Elsewhere sh's quotes stay.
 // No backend: the API is faked here.
+// The MCP tab opens on its servers' part (the Library's tabs are in parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -18,6 +19,7 @@ const HOME = "C:\\Users\\fd";
 const servers = [
   { name: "chrome-devtools", transport: "stdio", command: "cmd", args: ["/c", "C:\\Users\\fd\\AppData\\Roaming\\fnm\\node-versions\\v24.19.0\\installation\\npx.cmd", "-y", "chrome-devtools-mcp@latest"], agents: ["claude"] },
   { name: "spaced", transport: "stdio", command: "C:\\Program Files\\nodejs\\node.exe", args: ["say \"hi\"", ""], agents: ["claude"] },
+  { name: "odd", transport: "stdio", command: "node", args: ["a\\'; b\\\\c\\d\\"], agents: ["claude"] },
 ];
 const fixture = (servers) => ({
   dir: `${HOME}\\.magpie\\library`, backups: `${HOME}\\.magpie\\backups`, home: HOME,
@@ -58,10 +60,13 @@ const want = {
   Win32: {
     "chrome-devtools": "cmd /c C:\\Users\\fd\\AppData\\Roaming\\fnm\\node-versions\\v24.19.0\\installation\\npx.cmd -y chrome-devtools-mcp@latest",
     spaced: '"C:\\Program Files\\nodejs\\node.exe" "say ""hi""" ""',
+    odd: 'node "a\\\'; b\\\\c\\d\\"',
   },
   MacIntel: {
     "chrome-devtools": "cmd /c 'C:\\Users\\fd\\AppData\\Roaming\\fnm\\node-versions\\v24.19.0\\installation\\npx.cmd' -y chrome-devtools-mcp@latest",
     spaced: "'C:\\Program Files\\nodejs\\node.exe' 'say \"hi\"' ''",
+    // fish, too, reads each \ and ' of it back
+    odd: "node 'a'\\\\''\\''; b'\\\\'\\c\\d'\\\\''",
   },
 };
 
@@ -80,7 +85,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const ctx = await browser.newContext({ viewport: { width: 980, height: 500 } });
         await ctx.addInitScript((p) => {
           Object.defineProperty(Navigator.prototype, "platform", { get: () => p });
-          try { localStorage.setItem("magpie.libTab", "mcp"); } catch {}
+          try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {}
         }, platform);
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
@@ -110,7 +115,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await ed.waitFor({ state: "detached" });
           return saves.at(-1);
         };
-        for (const name of ["spaced", "chrome-devtools"]) {
+        for (const name of ["odd", "spaced", "chrome-devtools"]) {
           const was = servers.find((x) => x.name === name), got = await edit(name);
           assert.deepEqual([got.command, ...(got.args || [])], [was.command, ...was.args], name);
         }

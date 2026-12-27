@@ -61,7 +61,7 @@ function keyBalancePill(p, k) {
         set: moneyText(b.set, cny), when: new Date(b.from || b.at).toLocaleString(intlLang()),
         spent: moneyText(b.spent || 0, false) + (cny && b.rate ? " (" + moneyText((b.spent || 0) * b.rate, true) + ")" : ""),
       }),
-      b.left == null ? t(b.spentUnknown ? "Some synced usage couldn't be read, so what is left can't be counted" : "The dollar's rate in yuan isn't known yet, so what is left can't be counted") : "",
+      b.left == null ? t(b.spentUnknown ? "Some usage couldn't be read, so what is left can't be counted" : "The dollar's rate in yuan isn't known yet, so what is left can't be counted") : "",
       b.refill && b.next ? t("Refills to {set} on {when}", { set: moneyText(b.set, cny), when: new Date(b.next).toLocaleString(intlLang(), { dateStyle: "medium" }) }) : "",
       ...xs.map((x) => t("Of it, {left} of the {set} typed {when} is spent first and counts through {last}", { left: x.left == null ? "…" : moneyText(x.left, cny), set: moneyText(x.set, cny),
         when: new Date(x.at).toLocaleString(intlLang()), last: dateText(x.last) })),
@@ -217,4 +217,26 @@ window.keyBalanceFill = function (row, p, k) {
   if (!p.takesOwnBalance || p.balanceFound) return;
   const pill = keyBalancePill(p, k), gap = row.querySelector(":scope > .grow");
   gap ? gap.before(pill) : row.append(pill);
+};
+
+// typedBalances is the editor's Advanced row of p's keys with a balance
+// typed, each with Remove (as `magpie provider key-balance <key> off`).
+// The pill above is drawn only while magpie reads no balance for the key,
+// so once a Balance URL is set or one is found the typed amount was out of
+// sight, and came back stale when the read stopped (HuAustin, #9603).
+window.typedBalances = function (p) {
+  const box = el("div", "typed-bals"), many = p.keyList.length > 1;
+  for (const k of p.keyList) {
+    const b = k.balance;
+    if (!b) continue;
+    const cny = b.currency === "cny", name = keyShown(k), row = el("div", "pair wrap");
+    const amount = el("span", "", t("≈{usd} left", { usd: b.left == null ? (cny ? "¥" : "$") + "…" : moneyText(b.left, cny) }));
+    amount.title = new Date(b.at).toLocaleString(intlLang());
+    const rm = el("button", "text", t("Remove"));
+    rm.type = "button";
+    rm.onclick = () => accountAction("provider/keyownbalance", { id: p.id, account: k.id, balance: null }, t("{who} has no balance typed", { who: name }));
+    row.append(...many ? [el("span", "", name)] : [], amount, rm);
+    box.append(row);
+  }
+  return field(t("Typed balance"), box);
 };

@@ -85,11 +85,23 @@ const PricesHeader = "X-Magpie-Prices"
 // DecidersHeader asks a magpie's model list for its decision models too.
 const DecidersHeader = "X-Magpie-Deciders"
 
+// SelvesHeader names magpies by their catalog.Self, comma-separated. On
+// a model list it asks for, it is the magpie asking: the list it gets
+// leaves out what would lead back to it, a model it had from the asker
+// and a routing group whose every member goes back there (@eachg0 on X:
+// two magpies each the other's remote, and the found group of a model
+// both had held the asker's own one). On a request passed on to a remote
+// magpie it is every magpie the request has come through, this one
+// last: the remote passes over a member that goes back to one of them,
+// and a magpie that finds itself in it before the last answers 508
+// (the gateway's withCaller). Only a remote magpie is sent it.
+const SelvesHeader = "X-Magpie-Selves"
+
 // RemoteMagpiePreset is the preset's id.
 const RemoteMagpiePreset = "remote-magpie"
 
 // IsRemoteMagpie reports whether the provider is another magpie.
-func (p Provider) IsRemoteMagpie() bool { return p.Preset == RemoteMagpiePreset }
+func (p *Provider) IsRemoteMagpie() bool { return p.Preset == RemoteMagpiePreset }
 
 // remoteMagpieEndpoints puts every API on the address given, however it
 // was typed: the bare host and port (plain http, which magpie serves),
@@ -148,7 +160,7 @@ func magpieRoot(u string) string {
 // of their own (TakesInsecureTLS: acezan on Discord, a relay reached at
 // more than one address). A preset's, a subscription's and a plugin's
 // never do: their vendor's address is the vendor's.
-func (p Provider) TakesAddresses() bool {
+func (p *Provider) TakesAddresses() bool {
 	return p.Account == nil && (p.IsRemoteMagpie() || p.TakesInsecureTLS())
 }
 
@@ -179,7 +191,7 @@ func (p *Provider) customAddresses() {
 // its base URL is written: https when no scheme is typed, no trailing
 // slash, and an endpoint pasted whole cut to its base as the base URL's
 // API is (openAIBase, anthropicBase…).
-func (p Provider) customAddress(a string) string {
+func (p *Provider) customAddress(a string) string {
 	_, api := p.customBase()
 	return customCut(api, a)
 }
@@ -208,7 +220,7 @@ func customCut(api, u string) string {
 // customBase is the base URL a provider of the user's own was given, as a
 // save writes it, and its API: the one it was typed for (BaseAPI), else
 // its first.
-func (p Provider) customBase() (string, string) {
+func (p *Provider) customBase() (string, string) {
 	if b := p.baseOf(p.BaseAPI); b != "" {
 		return customCut(p.BaseAPI, b), p.BaseAPI
 	}
@@ -225,7 +237,7 @@ const maxAddresses = 8
 
 // checkAddresses holds a provider's other addresses to what can be
 // asked: each an http or https URL with a host.
-func (p Provider) checkAddresses() error {
+func (p *Provider) checkAddresses() error {
 	if len(p.Addresses) == 0 {
 		return nil
 	}
@@ -244,7 +256,7 @@ func (p Provider) checkAddresses() error {
 // failoverRoots is the addresses requests on p's behalf may go to, its
 // own first, when it has others (netproxy.WithFailover); an unsaved
 // test's are taken as a save would write them.
-func (p Provider) failoverRoots() []string {
+func (p *Provider) failoverRoots() []string {
 	if len(p.Addresses) == 0 || !p.TakesAddresses() {
 		return nil
 	}
@@ -273,7 +285,7 @@ func (p Provider) failoverRoots() []string {
 // has it taken off (https://b.example/relay/v1 for a base URL of
 // https://a.example/v1 is https://b.example/relay), and any other path
 // is the root's in its place.
-func (p Provider) customRoots() []string {
+func (p *Provider) customRoots() []string {
 	base, _ := p.customBase()
 	b, err := url.Parse(base)
 	if base == "" || err != nil || b.Host == "" || b.Scheme != "http" && b.Scheme != "https" {
@@ -281,7 +293,7 @@ func (p Provider) customRoots() []string {
 	}
 	path := b.Path
 	for _, u := range []string{customCut("chat", p.Chat), customCut("responses", p.Responses), customCut("anthropic", p.Anthropic),
-		customCut("gemini", p.Gemini), customCut("decide", p.Decide), customCut("", p.MediaURL), customCut("", p.ModelsURL), customCut("", p.BalanceURL)} {
+		customCut("gemini", p.Gemini), customCut("decide", p.Decide), customCut("", p.Decisions), customCut("", p.MediaURL), customCut("", p.ModelsURL), customCut("", p.BalanceURL)} {
 		e, err := url.Parse(u)
 		if u == "" || err != nil || !strings.EqualFold(e.Scheme, b.Scheme) || !strings.EqualFold(hostPort(e), hostPort(b)) {
 			continue
@@ -330,7 +342,7 @@ func sharedPath(a, b string) string {
 // Its key goes as x-api-key whatever the user's headers say (remoteKey).
 // A list is no turn of a conversation: ${sessionId} and ${threadId} in a
 // value are an id of the list's own (conversation.go).
-func (p Provider) listHeaders() map[string]string {
+func (p *Provider) listHeaders() map[string]string {
 	h := p.SentHeaders(context.Background())
 	if !p.IsRemoteMagpie() {
 		return h
@@ -349,14 +361,24 @@ func (p Provider) listHeaders() map[string]string {
 	h[PricesHeader] = "1"
 	h[DecidersHeader] = "1"
 	h[ServingHeader] = "1"
+	h[SelvesHeader] = catalog.Self()
 	return h
 }
 
 // listHeadersAt is listHeaders for a list asked at u: at OpenCode's
 // gateway with a session of the list's own (OpenCodeSession), unless the
 // user set one on the provider.
-func (p Provider) listHeadersAt(u string) map[string]string {
+func (p *Provider) listHeadersAt(u string) map[string]string {
 	h := p.listHeaders()
+	if p.Account == nil && !p.IsPlugin() && (p.Preset == "commandcode" || CommandCodeURL(u)) {
+		if !slices.ContainsFunc(slices.Collect(maps.Keys(h)), func(k string) bool { return strings.EqualFold(k, CommandCodeSessionHeader) }) {
+			h = maps.Clone(h)
+			if h == nil {
+				h = map[string]string{}
+			}
+			h[CommandCodeSessionHeader] = OwnConversation("magpie-").Session
+		}
+	}
 	if !OpenCodeURL(u) {
 		return h
 	}
@@ -381,13 +403,13 @@ func (p Provider) listHeadersAt(u string) map[string]string {
 	return h
 }
 
-// remotePrice is what a remote magpie's list said the model costs there,
-// if it said.
-func (p Provider) remotePrice(model string) (catalog.Price, bool) {
+// remotePrice is what a remote magpie's list said its model of the id own
+// costs there, if it said.
+func (p *Provider) remotePrice(own string) (catalog.Price, bool) {
 	if !p.IsRemoteMagpie() {
 		return catalog.Price{}, false
 	}
-	for _, m := range p.liveByID(model) {
+	for _, m := range p.liveByOwnID(own) {
 		if m.Price != nil {
 			return *m.Price, true
 		}
@@ -397,15 +419,15 @@ func (p Provider) remotePrice(model string) (catalog.Price, bool) {
 
 // RemotePriced reports whether the model's list price is the one a remote
 // magpie's list gave, for the editor to say whose it is.
-func (p Provider) RemotePriced(model string) bool {
-	_, ok := p.remotePrice(model)
+func (p *Provider) RemotePriced(model string) bool {
+	_, ok := p.remotePrice(p.OwnModelID(model))
 	return ok
 }
 
 // RemoteVia is the magpies a remote magpie's model passes through to its
 // vendor, as its list said, that magpie last (catalog's magpie_via.go);
 // nil for another provider's, or a list from a magpie from before.
-func (p Provider) RemoteVia(model string) []string {
+func (p *Provider) RemoteVia(model string) []string {
 	if !p.IsRemoteMagpie() {
 		return nil
 	}
@@ -420,7 +442,7 @@ func (p Provider) RemoteVia(model string) []string {
 // RemoteGroupModel reports whether model is one of a remote magpie's
 // routing groups, as its list said (magpie_by), not a model it serves:
 // a group here that holds one takes on its way (the gateway's viaOf).
-func (p Provider) RemoteGroupModel(model string) bool {
+func (p *Provider) RemoteGroupModel(model string) bool {
 	if !p.IsRemoteMagpie() {
 		return false
 	}
@@ -435,7 +457,7 @@ func (p Provider) RemoteGroupModel(model string) bool {
 // RemotePrefers is the API a remote magpie's list says it asks the model
 // on best (magpie_prefers, PreferredEndpoint there); "" for another
 // provider's model, or one from a magpie from before it said.
-func (p Provider) RemotePrefers(model string) Protocol {
+func (p *Provider) RemotePrefers(model string) Protocol {
 	if !p.IsRemoteMagpie() {
 		return ""
 	}

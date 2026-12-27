@@ -17,6 +17,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/testenv"
+	"github.com/yetone/magpie/internal/testenv/deafthread"
 )
 
 // recih: Web.Wait re-executed magpie without ending its gateway, so an
@@ -66,9 +67,11 @@ func TestWebShutdownKeepsClaudeSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			// Only for one that hangs, which says where by its own timeout: on a
+			// busy machine starting it, and starting it again, took 40s (#9895).
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, self, "-test.run=^TestWebShutdownKeepsClaudeSession$", "-test.v", "--", "web-shutdown-child", mode, "before", home)
+			cmd := exec.CommandContext(ctx, self, "-test.run=^TestWebShutdownKeepsClaudeSession$", "-test.v", "-test.timeout=4m", "--", "web-shutdown-child", mode, "before", home)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("%s: %v\n%s", mode, err, out)
 			}
@@ -121,6 +124,10 @@ func webShutdownChild(t *testing.T, mode, phase, home string) {
 	// Reexec passes these arguments to this test binary, now as the new
 	// magpie. No production process or installed binary is restarted.
 	os.Args[len(os.Args)-2] = "after"
+	// nor does a signal macOS refused hold it up for good (#6244)
+	if err := deafthread.LoseSignal(); err != nil {
+		t.Log(err)
+	}
 	if err := w.Wait(); err != nil {
 		t.Fatal(err)
 	}

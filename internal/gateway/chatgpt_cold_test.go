@@ -16,6 +16,7 @@ import (
 // reasoning the first had sealed. An API key's conversation is cold at
 // five minutes as before, and a ChatGPT one past chatGPTCold.
 func TestChatGPTConversationStaysPastFiveMinutes(t *testing.T) {
+	provider.ForgetReorders() // an earlier test's, which clocks put back below are before
 	chatgpt := func(user string) candidate {
 		return candidate{p: provider.Provider{ID: "codex", Account: &provider.Account{Agent: "codex", User: user}}, model: "gpt-6-sol", rest: "codex"}
 	}
@@ -43,7 +44,7 @@ func TestChatGPTConversationStaysPastFiveMinutes(t *testing.T) {
 		cs := []candidate{c.next, c.last}
 		pl := planned{order: []Weighed{{}, {}}}
 		_, _, _, key := affine("t", "", false, false, false, false, h, provider.Responses, first, first, cs, pl)
-		answered(key, c.last, 1, Usage{Input: 1200, CacheRead: 20000, CacheWrite: 1200})
+		answered(key, &c.last, 1, Usage{Input: 1200, CacheRead: 20000, CacheWrite: 1200})
 		t.Cleanup(func() { sticks.Lock(); delete(sticks.m, key); sticks.Unlock() })
 		sticks.Lock()
 		st := sticks.m[key]

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -67,8 +68,13 @@ func openCodeVersionAt(at place) string {
 }
 
 // openCodeVersionParts is v's major, minor and patch; ok false for a v
-// that doesn't start with them.
+// that doesn't start with them. A build off one of OpenCode 2's channels
+// (OpenCodeChannelBuild), 0.0.0 by its numbers, is newer than every 2.x
+// release, so it reads as the newest 2.x.
 func openCodeVersionParts(v string) (n [3]int, ok bool) {
+	if OpenCodeChannelBuild(v) {
+		return [3]int{2, math.MaxInt32, 0}, true
+	}
 	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
 	parts := strings.SplitN(v, ".", 3)
 	if len(parts) < 2 {
@@ -111,10 +117,14 @@ func openCodeDiscovers(v string) bool {
 // reads it, for agent id (opencode, or a fork that keeps its shape, which
 // gets neither OpenCode 2's words nor the plugin).
 func openCodeFileAt(at place, path, id string, block func() any) ocFile {
+	list := openCodeListAt(at, id, "")
+	on := func(api string) any { return magpieProviderJSONOn("opencode", at.list(list), at.gw(), api) }
 	if id != "opencode" {
-		return ocFile{path: path, block: block}
+		return ocFile{path: path, block: block, on: on}
 	}
-	f := ocFile{path: path, two: openCodeTwo(at), discover: openCodeDiscovers(openCodeVersionAt(at)), block: block}
+	two := openCodeTwo(at)
+	f := ocFile{path: path, two: two, discover: openCodeDiscovers(openCodeVersionAt(at)), block: block, on: on,
+		fixed: two && openCodeRowPick(at) != ""}
 	if at.spell == nil {
 		// OpenChamber's too (openCodeListOf): the plugin says which app
 		// started its OpenCode, and keeps OpenChamber's list for when
@@ -125,6 +135,12 @@ func openCodeFileAt(at place, path, id string, block func() any) ocFile {
 				return nil
 			}
 			return openCodeBlockFor(at, id, "openchamber")
+		}
+		f.chamberOn = func(api string) any {
+			if openCodeListOf("openchamber") == openCodeListOf("") {
+				return nil
+			}
+			return magpieProviderJSONOn("opencode", at.list("openchamber"), at.gw(), api)
 		}
 	}
 	return f
@@ -201,12 +217,12 @@ func openCodePluginWith(block, chamber any, shared bool) string {
 	// them on (opencode_protocol.go): each model's own where one names a
 	// package of its own. With none, each model's own lists what Chat's
 	// does, and a sync writes the plugin again when the list changes
-	api := ""
-	for k, npm := range openCodePackages {
-		if npm == b["npm"] && k != openCodeEach {
-			api = k
-		}
+	// a package the client set (opencode_follow.go) as the file names it
+	pkg, _ := b["package"].(string)
+	if pkg == "" {
+		pkg, _ = b["npm"].(string)
 	}
+	api, _ := openCodeAPIOfPackage(pkg)
 	ms, _ := b["models"].(orderedJSON)
 	for _, p := range ms {
 		if e, _ := p.v.(map[string]any); e != nil && e["provider"] != nil {
@@ -244,19 +260,20 @@ func (f ocFile) pluginSynced() error {
 	case !bytes.HasPrefix(edit.TrimBOM(cur), []byte(openCodePluginMark)):
 		return nil // the user's own
 	}
-	_, legacy := edit.GetJSON(f.path, "provider."+magpieID)
-	_, native := edit.GetJSON(f.path, openCodeNativeKey)
+	legacy := edit.HasJSON(f.path, "provider."+magpieID)
+	native := edit.HasJSON(f.path, openCodeNativeKey)
 	if !f.discover || !legacy && !native {
 		if cur == nil {
 			return nil
 		}
 		return os.Remove(path)
 	}
-	var chamber any
-	if f.chamber != nil {
-		chamber = f.chamber()
+	// on the protocol the client set, under providers for an OpenCode 2
+	key := openCodeV1Key
+	if f.two {
+		key = openCodeNativeKey
 	}
-	want := openCodePluginWith(f.block(), chamber, f.shared)
+	want := openCodePluginWith(f.blockAt(key)(), f.chamberAt(key), f.shared)
 	if string(cur) == want {
 		return nil
 	}

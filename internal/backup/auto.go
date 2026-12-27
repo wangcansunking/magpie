@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
@@ -289,7 +290,7 @@ func writeAuto(dir, reason string, b Bundle, si autoSealed, now time.Time) (Auto
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return AutoBackup{}, err
 	}
-	tmp, err := os.CreateTemp(dir, autoTemp)
+	tmp, err := appdir.CreateTemp(dir, autoTemp)
 	if err != nil {
 		return AutoBackup{}, err
 	}
@@ -339,7 +340,7 @@ func readAuto(path string) (AutoBackup, autoFile, error) {
 	if err := json.Unmarshal(data, &f); err != nil || f.Format != autoFormat {
 		return AutoBackup{}, f, ErrCorrupt
 	}
-	if f.Version < 1 || f.Version > 2 {
+	if f.Version < 1 || f.Version > maxSealVersion {
 		return AutoBackup{}, f, errNewer
 	}
 	s := sha256.Sum256(f.Bundle)
@@ -534,6 +535,7 @@ func autoCollect(app string, off []string) (Bundle, error) {
 		s.Proxy, s.ProxyCustom = "", ""
 		s.PluginProxy, s.PluginProxyCustom = "", ""
 		s.UpdateProxy, s.UpdateProxyCustom = "", ""
+		s.SyncProxy, s.SyncProxyCustom = "", ""
 		s.Proxies = nil
 		b.Settings = &s
 	}
@@ -668,7 +670,9 @@ func AutoRestore(name, app string) (Result, AutoBackup, error) {
 		return Result{}, AutoBackup{}, fmt.Errorf("couldn't back up the setup here first, so nothing was put back: %w", err)
 	}
 	pruneAuto(dir, ReasonRestore, c.keep(), now)
-	r, err := Restore(b, All)
+	parts := All
+	parts.Plugins = b.NewPlugins()
+	r, err := Restore(b, parts)
 	r.SignInsLocked = locked
 	return r, before, err
 }

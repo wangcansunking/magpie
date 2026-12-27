@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"log"
 	"net/http"
 	"time"
@@ -22,7 +23,9 @@ const movedDshCompactRested = "dsh-compact-rested"
 // provider serves that model (dshCompactElsewhere).
 const movedDshCompactFits = "dsh-compact-fits"
 
-func isDshAgent(agent string) bool { return agent == "dsh" || agent == "ds-bot" }
+func isDshAgent(agent string) bool {
+	return agent == "dsh" || agent == "ds-bot" || agent == "dsh-desktop"
+}
 
 // dshCompactTo is the model a DeepSeek Harness compaction (kind, as
 // serve recorded it: DSH's mark, or its compaction ask on a route that
@@ -124,11 +127,15 @@ func (s *Server) dshCompactElsewhere(r *http.Request, agent, kind, asked string,
 // a compaction of body: allowed to the key, not out of its limit itself,
 // and with a window known to hold body's tokens with room for the
 // summary. A routing group of the list counts by its own window; it goes
-// past a resting member by itself. "" when none does.
+// past a resting member by itself. A model Amazon Bedrock may refuse for
+// the account's data retention mode, or that was found since the preset was
+// written (AWSMayRefuse), is taken only when no other does. "" when none
+// does.
 func (s *Server) dshCompactFits(r *http.Request, agent, out string, body []byte, from provider.Protocol) string {
 	need := tokensOf(string(body))
 	need += need/8 + 8192
 	shown, _ := provider.CatalogFor(agent)
+	last := ""
 	for _, e := range provider.PickOrder(agent, shown) {
 		if e.Context < need || e.Group == "" && (e.Provider == nil || e.Provider.ID == out) {
 			continue
@@ -139,9 +146,13 @@ func (s *Server) dshCompactFits(r *http.Request, agent, out string, body []byte,
 		if e.Group == "" && s.compactOut(*e.Provider, e.Model, from) {
 			continue
 		}
+		if e.Group == "" && e.Provider.AWSMayRefuse(e.Model) {
+			last = cmp.Or(last, e.ID)
+			continue
+		}
 		return e.ID
 	}
-	return ""
+	return last
 }
 
 // compactOut says whether every candidate a request for p's model would
@@ -157,7 +168,7 @@ func (s *Server) compactOut(p provider.Provider, model string, from provider.Pro
 	cs := s.candidates(p, model, from)
 	now := time.Now()
 	for _, c := range cs {
-		rest, ok := restingOf(c)
+		rest, ok := c.resting()
 		if !ok || rest.there || rest.Why != failQuota && rest.Why != failCredit && rest.Why != failRate || !now.Before(rest.Until) {
 			return false
 		}
@@ -167,12 +178,16 @@ func (s *Server) compactOut(p provider.Provider, model string, from provider.Pro
 
 // allResting says whether every candidate a request for p's model would
 // try rests out of its limit, so it would be answered with the refusal
-// held for it (quotaHeld, timedHeld) without asking anyone.
+// held for it (quotaHeld, timedHeld, unservedHeld) without asking anyone.
 func (s *Server) allResting(p provider.Provider, model string, from provider.Protocol) bool {
-	cs := s.candidates(p, model, from)
+	cs, pl := s.plan(p, model, from)
+	cs, _ = alikeLeft(cs, pl, time.Now()) // as serve asks them
 	if _, _, ok := quotaHeld(cs); ok {
 		return true
 	}
-	_, _, ok := timedHeld(cs)
+	if _, _, ok := timedHeld(cs); ok {
+		return true
+	}
+	_, _, ok := unservedHeld(cs)
 	return ok
 }

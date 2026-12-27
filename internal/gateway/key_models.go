@@ -12,7 +12,6 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/usage"
 )
 
 // A gateway key may be held to some models (#882, access.Key.Models): it
@@ -66,7 +65,8 @@ func keyAllows(r *http.Request, p provider.Provider) func(model string) bool {
 	if !held {
 		return nil
 	}
-	return func(model string) bool { return modelAllowed(who, p, model) }
+	on := p // p itself, taken by the func, went to the heap for every request
+	return func(model string) bool { return modelAllowed(who, on, model) }
 }
 
 // keyListHolds is keyHolds for a list of models shown to the key: a
@@ -92,21 +92,7 @@ func spentFor(who access.Identity, p provider.Provider, model string) (access.Sp
 	if len(who.Spent) == 0 {
 		return access.SpentScope{}, false
 	}
-	ids := []string{p.ID + "/" + model}
-	if own := p.OwnModelID(model); own != model {
-		ids = append(ids, p.ID+"/"+own)
-	}
-	if local := p.ListedModelID(model); local != model {
-		ids = append(ids, p.ID+"/"+local)
-	}
-	var out access.SpentScope
-	found := false
-	for _, id := range ids {
-		if s, ok := who.SpentOn(id); ok && (!found || s.Reset.After(out.Reset)) {
-			out, found = s, true
-		}
-	}
-	return out, found
+	return who.SpentOn(p.CountedAs(model))
 }
 
 // spentRef is the spent limit a request for ref is refused by: a model's
@@ -535,14 +521,44 @@ func keyAllowed(r *http.Request, es []provider.Entry) []provider.Entry {
 // nothing stands in for it for the key (luckymanjc on Discord, 11-05: a
 // key held to every Codex model and his three accounts, his Remote
 // magpie's, was listed GPT-6-Luna alone, the one Codex model no group of
-// his listed alone). off is the list's own picks (ModelOff), nil for
-// none; a model they leave out stays out.
-func keyListed(r *http.Request, shown []provider.Entry, off func(string) bool) []provider.Entry {
+// his listed alone). So is one its provider leaves to the groups that have it
+// (Provider.HideGrouped). agent is whose list it is, "" no agent's; off is
+// the list's own picks (ModelOff), nil for none; a model they leave out
+// stays out.
+func keyListed(r *http.Request, agent string, shown []provider.Entry, off func(string) bool) []provider.Entry {
+	shown = notesUntold(r, keyHeldListed(r, agent, shown, off))
+	// a list not made for the agent asking (CatalogOf), and what a group
+	// stood in for, still have the providers kept from it
+	if kept := provider.KeptFrom(heldAs(r)); kept != nil {
+		shown = slices.DeleteFunc(slices.Clone(shown), kept)
+	}
+	return keyLevelsListed(r, shown)
+}
+
+// notesUntold is shown without the user's notes on their routing groups
+// (provider.Entry.Note, each group's description in the lists) for a
+// caller the gateway is shared with (listTrimmed: a gateway key, or
+// another computer): the notes are the owner's own words, as the
+// provider labels it isn't told are (toldModels). shown is shared and
+// read only, so a list with a note is copied first.
+func notesUntold(r *http.Request, shown []provider.Entry) []provider.Entry {
+	if !listTrimmed(r) || !slices.ContainsFunc(shown, func(e provider.Entry) bool { return e.Note != "" }) {
+		return shown
+	}
+	shown = slices.Clone(shown)
+	for i := range shown {
+		shown[i].Note = ""
+	}
+	return shown
+}
+
+// keyHeldListed is keyListed with the notes as they are.
+func keyHeldListed(r *http.Request, agent string, shown []provider.Entry, off func(string) bool) []provider.Entry {
 	who, held := keyListHolds(r)
 	if !held && (!withGatewayKey(r) || !provider.GroupsBound()) {
 		return shown
 	}
-	if ins := provider.GroupStandIns(); len(ins) > 0 {
+	if ins := provider.GroupStandIns(agent); len(ins) > 0 {
 		find := provider.GroupFinder()
 		given := func(id string) bool {
 			g, ms, ok := find(id)
@@ -590,7 +606,7 @@ func allowedCandidates(who access.Identity, cs []candidate, pl planned, members 
 		if !members[c.p.ID+"/"+c.model] && !modelAllowed(who, c.p, c.model) {
 			continue // a model the key may not use: skipped, as before
 		}
-		if !accountAllowed(who, c) {
+		if !accountAllowed(who, &c) {
 			held = true
 			if i < len(pl.order) {
 				w := pl.order[i]
@@ -607,17 +623,17 @@ func allowedCandidates(who access.Identity, cs []candidate, pl planned, members 
 	pl.order = order
 	// nor is one held for its credits there for a reset to bring back, or
 	// one past its cap for a conversation kept strictly on it
-	gone := func(c candidate) bool {
+	gone := func(c *candidate) bool {
 		return !members[c.p.ID+"/"+c.model] && !modelAllowed(who, c.p, c.model) || !accountAllowed(who, c)
 	}
-	pl.held = slices.DeleteFunc(slices.Clone(pl.held), gone)
-	pl.capped = slices.DeleteFunc(slices.Clone(pl.capped), gone)
+	pl.held = lessThose(pl.held, gone)
+	pl.capped = lessThose(pl.capped, gone)
 	// nor one whose own list lacks the model, asked once those that list
 	// it refused the model (unlistedNext)
 	var unlisted []candidate
 	var unlistedW []Weighed
 	for i, c := range pl.unlisted {
-		if !gone(c) {
+		if !gone(&c) {
 			unlisted, unlistedW = append(unlisted, c), append(unlistedW, pl.unlistedW[i])
 		}
 	}
@@ -630,7 +646,7 @@ func allowedCandidates(who access.Identity, cs []candidate, pl planned, members 
 // fingerprint — "<provider>/<ref>", told apart in lower case, as
 // accounts are. A key that lists none uses every account, as keys
 // always did.
-func accountAllowed(who access.Identity, c candidate) bool {
+func accountAllowed(who access.Identity, c *candidate) bool {
 	if len(who.Accounts) == 0 {
 		return true
 	}
@@ -703,7 +719,7 @@ func heldByGroupAt(r *http.Request, id string) *http.Request {
 // groupHeld is the name of the first of gs, routing groups a candidate is
 // reached through, held to accounts (Group.Accounts) that leave its account
 // or key out — by AllowsAccount, a gateway key's rule; "" for none.
-func groupHeld(c candidate, gs []provider.Group) string {
+func groupHeld(c *candidate, gs []provider.Group) string {
 	for _, g := range gs {
 		if len(g.Accounts) > 0 && !(access.Identity{Accounts: g.Accounts}).AllowsAccount(c.p.ID, c.p.AccountID()) {
 			return cmp.Or(g.Name, g.ID)
@@ -712,11 +728,17 @@ func groupHeld(c candidate, gs []provider.Group) string {
 	return ""
 }
 
+// onAccountOf is whether m is sent on the account or key of its provider
+// whose stable id is account: any, when it names none of its own.
+func onAccountOf(m provider.Member, account string) bool {
+	return m.Account == "" || (access.Identity{Accounts: []string{m.Account}}).AllowsAccount(m.Provider.ID, account)
+}
+
 // memberHeld is the name of g, the group m is a member of, when m names
 // an account of its own (Member.Account, EastonXvii on X) other than c's;
 // "" when it names none or c's.
-func memberHeld(c candidate, m provider.Member, g provider.Group) string {
-	if m.Account == "" || (access.Identity{Accounts: []string{m.Account}}).AllowsAccount(c.p.ID, c.p.AccountID()) {
+func memberHeld(c *candidate, m provider.Member, g provider.Group) string {
+	if onAccountOf(m, c.p.AccountID()) {
 		return ""
 	}
 	if len(m.Via) > 0 {
@@ -737,10 +759,10 @@ func memberHeld(c candidate, m provider.Member, g provider.Group) string {
 // drawing's, the decision path's).
 func allowedKey(who access.Identity, p provider.Provider, model string) (provider.Provider, bool) {
 	if p.Key == "" {
-		return p, p.Account == nil || accountAllowed(who, candidate{p: p, model: model})
+		return p, p.Account == nil && !who.Bars(p.ID) || accountAllowed(who, &candidate{p: p, model: model})
 	}
 	for _, k := range p.KeysOn() {
-		if q := p.WithKey(k); accountAllowed(who, candidate{p: q, model: model}) {
+		if q := p.WithKey(k); accountAllowed(who, &candidate{p: q, model: model}) {
 			return q, true
 		}
 	}
@@ -756,33 +778,57 @@ func allowedKey(who access.Identity, p provider.Provider, model string) (provide
 // them. With none left it gives the status and what the caller is told:
 // 403 when every one is set not to serve the model, or is one the calling
 // key may not use. A provider with no key and no account (a local ollama)
-// is itself.
+// is itself, unless it is kept to other agents (Identity.Bars).
 func (s *Server) onKeys(r *http.Request, p provider.Provider, model, asked string) ([]candidate, int, string) {
+	cs, _, code, msg := s.onKeysPlanned(r, p, model, asked, planned{media: true})
+	return cs, code, msg
+}
+
+// onKeysPlanned is onKeys with the plan too, its order in step with the
+// candidates and what was left out on its left, a refusal's as well: an
+// account the request pins (pinTo) is looked for in both. of says what the
+// request is: a media one's, or a Skydive session's, which is weighed as
+// the chats its account answers (planFor).
+func (s *Server) onKeysPlanned(r *http.Request, p provider.Provider, model, asked string, of planned) ([]candidate, planned, int, string) {
+	if provider.StaysHere(r.Context(), p) {
+		// it works in a folder on this computer, and the agent asking
+		// isn't connected here (local_folder.go)
+		return nil, planned{}, http.StatusForbidden, provider.LocalFolderError(p, asked)
+	}
 	if p.Account == nil && p.Key == "" && len(p.BudgetsOn()) == 0 {
-		return []candidate{{p: p, model: model, rest: p.ID}}, 0, ""
+		if who := access.Caller(r.Context()); who.Bars(p.ID) {
+			return nil, planned{}, http.StatusForbidden, keyAccountsError(who, asked)
+		}
+		return []candidate{{p: p, model: model, rest: p.ID}}, planned{}, 0, ""
 	}
 	q := p.Alone()
-	cs, pl := s.plan(q, model, provider.Chat)
+	cs, pl := s.planFor(q, model, provider.Chat, nil, of)
 	if len(cs) == 0 && slices.ContainsFunc(pl.left, func(w Weighed) bool { return w.Capped > 0 }) {
 		// every key held at its spend cap, or the provider at its
 		// budget (#1410): refused as a chat or a drawing is
 		// (drawingAccounts), never sent on regardless
-		msg, _ := cappedError(asked, pl.left, time.Now())
-		return nil, http.StatusTooManyRequests, msg
+		msg, _ := cappedError(asked, toldTo(withKey(r.Context()), pl.left), time.Now())
+		return nil, pl, http.StatusTooManyRequests, msg
 	}
 	if len(cs) == 0 && slices.ContainsFunc(pl.left, func(w Weighed) bool { return w.Barred }) && !slices.ContainsFunc(pl.left, func(w Weighed) bool { return !w.Barred && !w.StandIn }) {
-		return nil, http.StatusForbidden, barredError(asked, pl.left)
+		return nil, pl, http.StatusForbidden, barredError(asked, pl.left)
 	}
 	if keyWho, held := accountHolds(r); held {
-		cs = slices.DeleteFunc(cs, func(c candidate) bool { return !accountAllowed(keyWho, c) })
+		// whether the key may use the model is the caller's to say, which
+		// may go to it through a group: here it is the accounts alone
+		models := map[string]bool{}
+		for _, c := range cs {
+			models[c.p.ID+"/"+c.model] = true
+		}
+		cs, pl, _ = allowedCandidates(keyWho, cs, pl, models)
 		if len(cs) == 0 {
-			return nil, http.StatusForbidden, keyAccountsError(keyWho, asked)
+			return nil, pl, http.StatusForbidden, keyAccountsError(keyWho, asked)
 		}
 	}
 	if len(cs) == 0 {
 		cs = []candidate{{p: p, model: model, rest: p.ID}}
 	}
-	return cs, 0, ""
+	return cs, pl, 0, ""
 }
 
 // keyModelError is what a request for a model its key may not use is told.
@@ -798,12 +844,7 @@ func keyAccountsError(who access.Identity, model string) string {
 	if who.AgentOnly() {
 		return agentAccountsError(who, model)
 	}
-	also := ""
-	if who.Agent != "" {
-		// the key's accounts and the agent's share none
-		also = fmt.Sprintf(" %s is set to use %s alone (the provider's settings in magpie, Advanced, Accounts by agent).",
-			usage.AgentName(who.Agent), access.AccountsShown(provider.AccountNames(), provider.AgentAccounts(who.Agent)))
-	}
+	also := keyAgentAlso(who)
 	if who.Group != "" {
 		msg := fmt.Sprintf("The routing group %q is held to some accounts, and none of the accounts or keys behind %s is one of them; it may use %s. Change the group's accounts in magpie's Routing page",
 			who.Group, model, keyAccountNames(who))
@@ -814,6 +855,96 @@ func keyAccountsError(who access.Identity, model string) string {
 	}
 	return fmt.Sprintf("The gateway key %q is not allowed to use the accounts behind %s: no account or key behind it is one the key may use; it may use %s. Change the key's accounts in magpie's Gateway page, or use an account it has.",
 		who.KeyName, model, keyAccountNames(who)) + also
+}
+
+// keyAgentAlso is what a key's 403 adds when the request's agent is set
+// to use some accounts alone too: the key's accounts and the agent's
+// share none. The agent's are not named: none is the key's, and the
+// key's holder may be someone the key was shared with, who is told only
+// the accounts the key may use (keyAccountNames).
+func keyAgentAlso(who access.Identity) string {
+	if who.Agent == "" {
+		return ""
+	}
+	if len(agentAccounts(who.Agent)) == 0 {
+		return fmt.Sprintf(" %s is kept from some providers, too (the provider's settings in magpie, Advanced, Allowed agents).", agentShown(who.Agent))
+	}
+	return fmt.Sprintf(" %s is set to use other accounts alone (the provider's settings in magpie, Advanced, Accounts by agent).",
+		agentShown(who.Agent))
+}
+
+// keyListsError is keyAccountsError when some of the accounts the key
+// (or its routing group, who.Group) may use are behind the model, left
+// out only as they don't serve it: the vendor's list for the account's
+// plan leaves it out, or the vendor refused it there lately (pl.unlisted
+// the hold kept), or the account's own list in magpie does
+// (Weighed.Barred). The accounts serving it are outside the key's, so
+// the 403 said no account behind the model was one the key may use, and
+// "it may use copilot/<account>" read as a contradiction: the account
+// was behind the model, its plan was what left the model out (#9749,
+// moooyo: a key held to one of two Copilot accounts, a model only the
+// other's plan lists). With none so, it is keyAccountsError
+// (groupBarredError for a group).
+func keyListsError(who access.Identity, model string, pl planned) string {
+	if who.AgentOnly() {
+		return agentAccountsError(who, model)
+	}
+	add := func(to []string, w Weighed) []string {
+		if name := strings.TrimSpace(w.Name + " " + w.shown()); !slices.Contains(to, name) {
+			to = append(to, name)
+		}
+		return to
+	}
+	var unlisted, barred []string
+	serving := false
+	pid := ""
+	for i := range pl.unlisted {
+		// the ones allowedCandidates kept: the key's, its group's members
+		if i < len(pl.unlistedW) {
+			unlisted = add(unlisted, pl.unlistedW[i])
+		}
+	}
+	for _, w := range pl.left {
+		switch {
+		case w.Held && w.HeldBy == who.Group:
+			// held by allowedCandidates: an account the key may not use,
+			// so it is never named to the key's holder, who may be a
+			// friend the key was shared with; the user's own trace and
+			// the Requests page name it
+			serving = true
+		case w.Barred && who.AllowsAccount(w.barredAccount[0], w.barredAccount[1]):
+			barred = add(barred, w)
+			pid = cmp.Or(pid, w.Provider)
+		}
+	}
+	if len(unlisted) == 0 {
+		if who.Group != "" {
+			return groupBarredError(who, model, pl.left)
+		}
+		if len(barred) == 0 {
+			return keyAccountsError(who, model)
+		}
+	}
+	var why []string
+	if len(unlisted) > 0 {
+		why = append(why, fmt.Sprintf("%s doesn't serve %s on its plan: its provider's list of models for the account leaves it out, or the provider refused it there lately",
+			strings.Join(unlisted, ", "), model))
+	}
+	if len(barred) > 0 {
+		why = append(why, fmt.Sprintf("%s has its own list of models in magpie, which leaves out %s (add it in Providers → the account's Models, or with magpie provider account-models %s)",
+			strings.Join(barred, ", "), model, pid))
+	}
+	held := fmt.Sprintf("The gateway key %q is held to some accounts (%s)", who.KeyName, keyAccountNames(who))
+	change := "Change the key's accounts in magpie's Gateway page"
+	if who.Group != "" {
+		held = fmt.Sprintf("The routing group %q is held to some accounts (%s)", who.Group, keyAccountNames(who))
+		change = "Change the group's accounts in magpie's Routing page"
+	}
+	msg := held + ". Of those, " + strings.Join(why, "; and ") + "."
+	if serving {
+		msg += " An account outside them serves it."
+	}
+	return msg + " " + change + ", or use a model its accounts serve." + keyAgentAlso(who)
 }
 
 // groupBarredError is keyAccountsError for a routing group held to some
@@ -845,14 +976,40 @@ func groupBarredError(who access.Identity, model string, left []Weighed) string 
 // agentAccountsError is keyAccountsError for a request held by the
 // accounts its agent was set to use alone (HeldToAgent): the account or
 // key set for it is off, resting with no other to take its place, or
-// doesn't serve the model.
+// doesn't serve the model. keptError when the model's provider is kept to
+// other agents.
 func agentAccountsError(who access.Identity, model string) string {
-	set := usage.AgentName(who.Agent) + " is"
+	if msg := keptError(who, model); msg != "" {
+		return msg
+	}
+	set := agentShown(who.Agent) + " is"
 	if who.Agent == OwnAgent {
 		set = "magpie's own requests are"
 	}
 	return fmt.Sprintf("%s set to use %s alone, and none of the accounts or keys behind %s is one of them. Change it in the provider's settings in magpie (Advanced, Accounts by agent), or use a model it serves.",
 		set, keyAccountNames(who), model)
+}
+
+// keptError is agentAccountsError for a model of a provider kept to other
+// agents than who's (Provider.OnlyAgents), "" for any other: its provider
+// by its id, as the model's own is, which a caller the gateway is shared
+// with may be told (toldModels).
+func keptError(who access.Identity, model string) string {
+	p, _, ok := resolveServed(model)
+	switch {
+	case ok && who.Bars(p.ID):
+		model = p.ID
+	case len(agentAccounts(who.Agent)) > 0 || !slices.ContainsFunc(who.Accounts, access.IsNone):
+		return ""
+	}
+	who1 := agentShown(who.Agent) + " may not use it"
+	switch who.Agent {
+	case OwnAgent:
+		who1 = "magpie's own requests may not use it"
+	case "", "other": // agentOf's for a request that names none
+		who1 = "magpie can't tell which agent this request is from, so it may not use it"
+	}
+	return fmt.Sprintf("%s is kept to other agents: %s. Change it in the provider's settings in magpie (Advanced, Allowed agents), or use another provider's model.", model, who1)
 }
 
 // groupsHeldError is what a request is told when every account or key
@@ -895,6 +1052,18 @@ func keyAccountNames(who access.Identity) string {
 	return access.AccountsShown(provider.AccountNames(), accounts)
 }
 
+// resolveServed is what serve and count_tokens take id to be:
+// provider.Resolve, else a bare claude-* id no list has as the Claude
+// subscription's (provider.ClaudeUnlisted). A key's hold is checked
+// against the same, so a key held to some models is refused such an id as
+// it is "claude/<id>".
+func resolveServed(id string) (provider.Provider, string, bool) {
+	if p, model, ok := provider.Resolve(id); ok {
+		return p, model, true
+	}
+	return provider.ClaudeUnlisted(id)
+}
+
 // countHeld answers the 403 a gateway key held to some models (#882) gets
 // for counting tokens on one it may not use, as it would be refused
 // serving it: Anthropic's count_tokens and Gemini's :countTokens, id the
@@ -913,7 +1082,7 @@ func countHeld(w http.ResponseWriter, r *http.Request, proto provider.Protocol, 
 	if sid, ok := provider.AutoStandIn(id); ok {
 		id = sid
 	}
-	p, model, ok := provider.Resolve(id)
+	p, model, ok := resolveServed(id)
 	if !ok {
 		return false // counted nowhere: a local estimate, as before
 	}

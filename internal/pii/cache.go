@@ -8,9 +8,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/fileid"
 	"github.com/yetone/magpie/internal/redact"
 )
 
@@ -44,6 +47,7 @@ type diskState struct {
 	mu     sync.Mutex
 	loaded string // the file read into cache, once
 	timer  *time.Timer
+	found  bool // the timer writes the cache file too (saveSoon)
 	saving sync.Mutex
 	// saves counts a timer's write from when it is set until it is
 	// done, so a test's cleanup can wait for one under way.
@@ -55,10 +59,30 @@ type diskState struct {
 	// counts it in the head (appendCache), rather than write the whole
 	// cache (some 2 MB) again for a burst's few answers. file is "" when
 	// that isn't known, and the next write is the whole cache.
+	leftFile
+	// sent is the same of the sent file (saveSent), and speed the model's
+	// speed it holds; both held under saving
+	sent  leftFile
+	speed float64
+}
+
+// leftFile is a file as this process left it: its path ("" when not
+// known), how many entries it holds, in how many bytes, and which file it
+// is.
+type leftFile struct {
 	file  string
 	count int
 	size  int64
 	info  os.FileInfo
+}
+
+// leave notes that the file at p holds count entries in size bytes, or
+// that nothing is known when it isn't that long.
+func (l *leftFile) leave(p string, count, size int) {
+	*l = leftFile{}
+	if info, err := fileid.Stat(p); err == nil && info.Size() == int64(size) {
+		*l = leftFile{p, count, info.Size(), info}
+	}
 }
 
 // The file is written whole again once it holds half as many entries
@@ -78,6 +102,7 @@ func (bk *backend) loadCache() {
 		return
 	}
 	disk.loaded = p
+	bk.loadSent()
 	b, err := os.ReadFile(p)
 	if err != nil {
 		return
@@ -87,7 +112,7 @@ func (bk *backend) loadCache() {
 		return // a file cut short or not ours: nothing is kept, the model asked again
 	}
 	if bytes.HasPrefix(b, []byte(cacheMagic)) {
-		if info, err := os.Stat(p); err == nil && info.Size() == int64(len(b)) {
+		if info, err := fileid.Stat(p); err == nil && info.Size() == int64(len(b)) {
 			disk.saving.Lock()
 			disk.file, disk.count, disk.size, disk.info = p, len(es), info.Size(), info
 			disk.saving.Unlock()
@@ -98,8 +123,8 @@ func (bk *backend) loadCache() {
 	// What the cache holds already stays. A text written twice (its
 	// answer added again) is read as its last.
 	var had map[[32]byte]bool
-	if cache.ll.Len() > 0 {
-		had = make(map[[32]byte]bool, cache.ll.Len())
+	if cache.len() > 0 {
+		had = make(map[[32]byte]bool, cache.len())
 		for k := range cache.m {
 			had[k] = true
 		}
@@ -112,18 +137,32 @@ func (bk *backend) loadCache() {
 }
 
 // saveSoon writes the file saveAfter from now, unless a write is due.
-func (bk *backend) saveSoon() {
+func (bk *backend) saveSoon() { bk.saveAfter(true) }
+
+// saveSentSoon writes the sent file saveAfter from now, and the cache
+// file only if saveSoon asked for it meanwhile: a request's mark, before
+// the model read anything of it, doesn't write a cache file with
+// nothing new in it.
+func (bk *backend) saveSentSoon() { bk.saveAfter(false) }
+
+func (bk *backend) saveAfter(found bool) {
 	disk := bk.disk
 	disk.mu.Lock()
 	defer disk.mu.Unlock()
+	disk.found = disk.found || found
 	if disk.timer == nil {
 		disk.saves.Add(1)
 		disk.timer = time.AfterFunc(saveAfter, func() {
 			defer disk.saves.Done()
 			disk.mu.Lock()
 			disk.timer = nil
+			found := disk.found
+			disk.found = false
 			disk.mu.Unlock()
-			bk.saveCache()
+			if found {
+				bk.saveCache()
+			}
+			bk.saveSent()
 		})
 	}
 }
@@ -144,8 +183,8 @@ func (bk *backend) saveCache() error {
 		var add []byte
 		n := 0
 		for k := range cache.fresh {
-			if e, ok := cache.m[k]; ok {
-				add = appendEntry(add, e.Value.(*entry))
+			if i, ok := cache.m[k]; ok {
+				add = appendEntry(add, &cache.slots[i].entry)
 				n++
 			}
 		}
@@ -161,7 +200,7 @@ func (bk *backend) saveCache() error {
 		cache.mu.Lock()
 	}
 	b := encodeCache(cache)
-	n := cache.ll.Len()
+	n := cache.len()
 	cache.fresh, cache.lost = nil, false
 	cache.mu.Unlock()
 	err := writeWhole(p, b)
@@ -172,10 +211,166 @@ func (bk *backend) saveCache() error {
 		cache.mu.Unlock()
 		return err
 	}
-	disk.file, disk.count, disk.size, disk.info = "", 0, 0, nil
-	if info, err := os.Stat(p); err == nil && info.Size() == int64(len(b)) {
-		disk.file, disk.count, disk.size, disk.info = p, n, info.Size(), info
+	disk.leave(p, n, len(b))
+	return nil
+}
+
+// What a request sent without the model's reading (the backlog of the
+// requests after it, backend.sent) and the model's speed of late
+// (backend.speed) are kept beside the cache file too, and read with it.
+// Before, a restart forgot both. Each conversation's history sent
+// unread before it was then taken for text its next request adds, and
+// waited for where the model would read it in time, though it goes as
+// it went (redact's sentSpans, kept on disk); and the first requests,
+// with no speed known, waited for every text they added with no plan,
+// to their bound in the queue (MoChou on Discord, 12-19: every request
+// that waited 1.8s or more of 138 came in the 8 minutes after a
+// restart). The file holds sentMagic, the speed (a float64's bits), a
+// count, and the hashes of what is still unread: never a text.
+const sentMagic = "psent001"
+
+// sentKept is how many hashes a write of the whole sent file holds at
+// most. What is added to its end since may be half as many again; past
+// that it is written whole.
+const sentKept = 10000
+
+// sentHead is how long the sent file is before its first hash.
+const sentHead = len(sentMagic) + 12
+
+// sentPath is where bk's sent file is: beside its cache file.
+func (bk *backend) sentPath() string { return strings.TrimSuffix(bk.path(), ".bin") + ".sent" }
+
+// loadSent reads the sent file, the first time Find is asked (with
+// disk.mu held). A file cut short or not ours is read as empty.
+func (bk *backend) loadSent() {
+	p := bk.sentPath()
+	b, err := os.ReadFile(p)
+	if err != nil || len(b) < sentHead || string(b[:len(sentMagic)]) != sentMagic {
+		return
 	}
+	v := math.Float64frombits(binary.LittleEndian.Uint64(b[len(sentMagic):]))
+	count := int(binary.LittleEndian.Uint32(b[len(sentMagic)+8:]))
+	if len(b) != sentHead+count*32 || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return
+	}
+	ks := make([][32]byte, count)
+	for i := range ks {
+		copy(ks[i][:], b[sentHead+i*32:])
+	}
+	bk.sent.keep(ks)
+	bk.disk.saving.Lock()
+	defer bk.disk.saving.Unlock()
+	bk.disk.sent.leave(p, count, len(b))
+	if v > 0 && bk.speed.CompareAndSwap(0, math.Float64bits(v)) {
+		bk.disk.speed = v
+	}
+}
+
+// saveSent saves the hashes added to the set since it was last saved, and
+// the speed once it moved by a tenth. What the cache holds (the model read
+// it since) is left out, so a request read in time writes nothing. The
+// rest goes to the end of the file: the whole of it, up to 320 KB, was
+// written again and synced after every request with a new text, most often
+// with the bytes it held. The file is written whole when it isn't as this
+// process left it, or is full.
+func (bk *backend) saveSent() error {
+	disk := bk.disk
+	disk.saving.Lock()
+	defer disk.saving.Unlock()
+	v := math.Float64frombits(bk.speed.Load())
+	moved := v > 0 && math.Abs(v-disk.speed) > disk.speed/10
+	read := func(k [32]byte) bool { _, ok := bk.cache.m[k]; return ok }
+	p := bk.sentPath()
+	bk.cache.mu.Lock()
+	ks, whole := bk.sent.takeFresh(read)
+	bk.cache.mu.Unlock()
+	if !whole && len(ks) == 0 && !moved {
+		return nil
+	}
+	if !whole && disk.sent.file == p && disk.sent.count+len(ks) <= sentKept+sentKept/2 {
+		head := appendSentHead(nil, v, disk.sent.count+len(ks))
+		if disk.sent.add(appendHashes(nil, ks), len(ks), head) == nil {
+			disk.speed = v
+			return nil
+		}
+	}
+	bk.cache.mu.Lock()
+	ks = bk.sent.take(read, sentKept)
+	bk.cache.mu.Unlock()
+	b := appendHashes(appendSentHead(make([]byte, 0, sentHead+len(ks)*32), v, len(ks)), ks)
+	disk.sent = leftFile{}
+	if err := writeWhole(p, b); err != nil {
+		bk.sent.again()
+		return err
+	}
+	disk.sent.leave(p, len(ks), len(b))
+	disk.speed = v
+	return nil
+}
+
+// appendSentHead adds the head of a sent file of n hashes to b.
+func appendSentHead(b []byte, speed float64, n int) []byte {
+	b = append(b, sentMagic...)
+	b = binary.LittleEndian.AppendUint64(b, math.Float64bits(speed))
+	return binary.LittleEndian.AppendUint32(b, uint32(n))
+}
+
+func appendHashes(b []byte, ks [][32]byte) []byte {
+	b = slices.Grow(b, len(ks)*32)
+	for i := range ks {
+		b = append(b, ks[i][:]...)
+	}
+	return b
+}
+
+// add writes n entries, b, to the end of the file, then head, which
+// counts them, over its start. It isn't synced: a power cut may lose the
+// hashes last added, or leave a file whose length and count disagree,
+// which is read as empty. A file this process didn't leave so isn't
+// touched.
+func (l *leftFile) add(b []byte, n int, head []byte) error {
+	f, err := l.open(l.file)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if len(b) > 0 {
+		if _, err := f.WriteAt(b, l.size); err != nil {
+			return err
+		}
+	}
+	if _, err := f.WriteAt(head, 0); err != nil {
+		return err
+	}
+	return l.added(f, n, len(b))
+}
+
+// open opens the file at p to add to it, if it is still as l has it.
+func (l *leftFile) open(p string) (*os.File, error) {
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && (!os.SameFile(info, l.info) || info.Size() != l.size) {
+		err = errNotOurs
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// added notes that f, l's file, holds n entries more in size bytes more.
+func (l *leftFile) added(f *os.File, n, size int) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	l.count += n
+	l.size += int64(size)
+	l.info = info
 	return nil
 }
 
@@ -188,18 +383,11 @@ var errNotOurs = errors.New("the cache file changed")
 // touched. Cut off part way, the file's count and its length disagree,
 // and it is read as empty, as a half-written file always was.
 func (d *diskState) appendCache(p string, add []byte, n int) error {
-	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	f, err := d.open(p)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(info, d.info) || info.Size() != d.size {
-		return errNotOurs
-	}
 	if _, err := f.WriteAt(add, d.size); err != nil {
 		return err
 	}
@@ -211,13 +399,7 @@ func (d *diskState) appendCache(p string, add []byte, n int) error {
 	if err := f.Sync(); err != nil {
 		return err
 	}
-	if info, err = f.Stat(); err != nil {
-		return err
-	}
-	d.count += n
-	d.size += int64(len(add))
-	d.info = info
-	return nil
+	return d.added(f, n, len(add))
 }
 
 // writeWhole writes b to a file beside p and renames it over p.
@@ -247,19 +429,16 @@ func writeWhole(p string, b []byte) error {
 // and label.
 func encodeCache(c *lru) []byte {
 	size := len(cacheMagic) + 4
-	for e := c.ll.Back(); e != nil; e = e.Prev() {
-		en := e.Value.(*entry)
+	c.oldestFirst(func(en *entry) {
 		size += 34
 		for _, f := range en.fs {
 			size += 13 + min(len(f.Label), 255)
 		}
-	}
+	})
 	b := make([]byte, 0, size)
 	b = append(b, cacheMagic...)
-	b = binary.LittleEndian.AppendUint32(b, uint32(c.ll.Len()))
-	for e := c.ll.Back(); e != nil; e = e.Prev() {
-		b = appendEntry(b, e.Value.(*entry))
-	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(c.len()))
+	c.oldestFirst(func(en *entry) { b = appendEntry(b, en) })
 	return b
 }
 

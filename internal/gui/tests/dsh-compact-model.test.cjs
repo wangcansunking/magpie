@@ -27,7 +27,7 @@ const fresh = (wired = true) => ({
       { key: "model", label: "model", value: wired ? "magpie/fake/m1" : "", options: wired ? models.map((m) => ({ ...m, value: "magpie/" + m.value })) : [] },
       { key: "compact_model", label: "compaction model", value: "", options: wired ? models.map((m) => ({ ...m, value: "magpie/" + m.value })) : [] },
     ],
-  }],
+  }, { id: "codex", name: "Codex", path: "/test/.codex/config.toml", icon: "codex-color", wired, fields: [] }],
   profiles: [],
 });
 
@@ -41,6 +41,10 @@ const routes = [
     order: [{ ...seat, id: "trae-cn", provider: "trae-cn", name: "Trae CN", model: "deepseek-v4.1-flash" }], tries: [{ id: "trae-cn", model: "deepseek-v4.1-flash", start: at(1), done: true, status: 200, ms: 900 }], done: true, status: 200, ms: 900, tokens: 1200 },
   { id: 3, seq: 3, time: at(2), agent: "dsh", model: "kimi/kimi-for-coding", provider: "zhipu", kind: "compact", moved: { to: "zhipu/glm-5.2", why: "dsh-compact-fits" },
     order: [{ ...seat, id: "zhipu", provider: "zhipu", name: "Zhipu", model: "glm-5.2" }], tries: [{ id: "zhipu", model: "glm-5.2", start: at(2), done: true, status: 200, ms: 900 }], done: true, status: 200, ms: 900, tokens: 1200 },
+  // Codex's compaction on the model set for it, on /v1 under a provider
+  // of its own too (Mahiro on Discord): the same story, Codex's name in it
+  { id: 4, seq: 4, time: at(3), agent: "codex", model: "fake/m1", provider: "fake", kind: "compact", moved: { to: "fake/m2", why: "codex-compact" },
+    order: [{ ...seat, agent: "codex" }], tries: [{ id: "fake", model: "m2", start: at(3), done: true, status: 200, ms: 900 }], done: true, status: 200, ms: 900, tokens: 1200 },
 ];
 
 function server(lang, fixture) {
@@ -59,7 +63,7 @@ function server(lang, fixture) {
     }
     if (url.pathname === "/api/gateway/trace") {
       if (url.searchParams.has("wait")) return new Promise(() => {});
-      return json({ mine: true, now: now.toISOString(), seq: 3, totals: { requests: 3, rerouted: 0, errors: 0 }, routes });
+      return json({ mine: true, now: now.toISOString(), seq: 4, totals: { requests: 4, rerouted: 0, errors: 0 }, routes });
     }
     if (url.pathname === "/api/gateway/history") return json({ cut: false, days: [], routes: [] });
     if (url.pathname === "/api/gateway/session-titles") return json({ titles: {} });
@@ -83,13 +87,13 @@ const W = {
     rested: "DeepSeek Harness asked for workbuddy/deepseek-v4.1-flash to compact its conversation, and its provider is out of its limit; magpie served it on trae-cn/deepseek-v4.1-flash, the same model from another provider.",
     fits: "DeepSeek Harness asked for kimi/kimi-for-coding to compact its conversation, and its provider is out of its limit; magpie served it on zhipu/glm-5.2, a model of its list from another provider whose window holds the conversation." },
   zh: { unset: "压缩模型：会话所用的模型", def: "默认", note: "每次压缩都用会话所用的模型", set: "压缩模型：M2",
-    moved: "DeepSeek Harness 请求用 fake/m1 压缩它的对话；magpie 让 fake/m2 来处理，即为它的压缩设定的模型。",
-    rested: "DeepSeek Harness 请求用 workbuddy/deepseek-v4.1-flash 压缩它的对话，而它的服务商已超出限额；magpie 让 trae-cn/deepseek-v4.1-flash 来处理，即另一家服务商的同一模型。",
-    fits: "DeepSeek Harness 请求用 kimi/kimi-for-coding 压缩它的对话，而它的服务商已超出限额；magpie 让 zhipu/glm-5.2 来处理，即它的模型列表中另一家服务商的、上下文窗口装得下这段对话的模型。" },
+    moved: "DeepSeek Harness 请求用 fake/m1 压缩会话；改用 fake/m2，即为压缩设置的模型。",
+    rested: "DeepSeek Harness 请求用 workbuddy/deepseek-v4.1-flash 压缩会话，但其供应商已超出限额；改用 trae-cn/deepseek-v4.1-flash，即另一家供应商的同一模型。",
+    fits: "DeepSeek Harness 请求用 kimi/kimi-for-coding 压缩会话，但其供应商已超出限额；改用 zhipu/glm-5.2，即模型列表中另一家供应商的、窗口足够大的模型。" },
   "zh-TW": { unset: "壓縮模型：工作階段所用的模型", def: "預設", note: "每次壓縮都用工作階段所用的模型", set: "壓縮模型：M2",
-    moved: "DeepSeek Harness 請求用 fake/m1 壓縮它的對話；magpie 讓 fake/m2 來處理，即為它的壓縮設定的模型。",
-    rested: "DeepSeek Harness 請求用 workbuddy/deepseek-v4.1-flash 壓縮它的對話，而它的服務商已超出限額；magpie 讓 trae-cn/deepseek-v4.1-flash 來處理，即另一家服務商的同一模型。",
-    fits: "DeepSeek Harness 請求用 kimi/kimi-for-coding 壓縮它的對話，而它的服務商已超出限額；magpie 讓 zhipu/glm-5.2 來處理，即它的模型列表中另一家服務商的、上下文視窗裝得下這段對話的模型。" },
+    moved: "DeepSeek Harness 請求用 fake/m1 壓縮會話；改用 fake/m2，即為壓縮設定的模型。",
+    rested: "DeepSeek Harness 請求用 workbuddy/deepseek-v4.1-flash 壓縮會話，但其供應商已超出限額；改用 trae-cn/deepseek-v4.1-flash，即另一家供應商的同一模型。",
+    fits: "DeepSeek Harness 請求用 kimi/kimi-for-coding 壓縮會話，但其供應商已超出限額；改用 zhipu/glm-5.2，即模型列表中另一家供應商的、視窗足夠大的模型。" },
   ja: { unset: "圧縮モデル：セッションのモデル", def: "デフォルト", note: "圧縮はいつもセッションのモデルで行う", set: "圧縮モデル：M2",
     moved: "DeepSeek Harness は会話の圧縮に fake/m1 をリクエストしました。magpie は fake/m2（圧縮用に設定されたモデル）で応答しました。",
     rested: "DeepSeek Harness は会話の圧縮に workbuddy/deepseek-v4.1-flash をリクエストしましたが、そのプロバイダーは上限に達しています。magpie は trae-cn/deepseek-v4.1-flash（別のプロバイダーの同じモデル）で応答しました。",
@@ -172,8 +176,8 @@ for (const engine of engines) {
 
         fixture.state = fresh();
         await page.goto("http://magpie.test/?view=routing");
-        await page.locator(".rt-req").nth(2).waitFor();
-        for (const why of [w.moved, w.rested, w.fits]) {
+        await page.locator(".rt-req").nth(3).waitFor();
+        for (const why of [w.moved, w.rested, w.fits, w.moved.replace("DeepSeek Harness", "Codex")]) {
           const titles = await page.locator(".rt-req").evaluateAll((es) => es.map((e) => e.getAttribute("title") || ""));
           const i = titles.findIndex((x) => x.includes("\n" + why));
           assert(i >= 0, `no row's title says\n${why}\nin\n${titles.join("\n--\n")}`);

@@ -3,7 +3,8 @@
 // Discord: magpie in Docker couldn't sign in to Command Code). Its Studio
 // page posts the key to magpie's own 127.0.0.1 port, unseen, so there is no
 // address to paste: while the sign-in waits, the box says to make an API key
-// on Command Code's keys page, links that page, and takes the key in a
+// on Command Code's keys page, links that page (opened from magpie's own
+// dialog, which names its host), and takes the key in a
 // hidden field that posts it once to the sign-in's callback route. A
 // plugin's browser sign-in that can't come back (the community Command Code
 // plugin's) offers the plugin's own API key way instead: the waiting sign-in
@@ -14,6 +15,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const KEYS = "https://commandcode.ai/settings/keys";
@@ -60,13 +62,13 @@ const W = {
   en: {
     anyway: "Sign in anyway",
     say: "If the page can't reach magpie (it runs on a server or in Docker), make an API key on Command Code's keys page and paste it here.",
-    keys: "Open the keys page", field: "API key", finish: "Finish sign-in",
+    keys: "Open the keys page", field: "API key", finish: "Finish sign-in", open: "Open",
     instead: "Use an API key instead", pluginKey: "API key (cmdplug.test/keys)",
   },
   zh: {
     anyway: "仍然登录",
     say: "若页面连不上 magpie（运行在服务器或 Docker 中），请在 Command Code 的密钥页创建 API 密钥并粘贴到这里。",
-    keys: "打开密钥页面", field: "API 密钥", finish: "完成登录",
+    keys: "打开密钥页面", field: "API 密钥", finish: "完成登录", open: "打开",
     instead: "改用 API 密钥", pluginKey: "API key (cmdplug.test/keys)",
   },
 };
@@ -94,7 +96,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.addInitScript(() => { window.opened = []; window.open = (u) => { window.opened.push(u); return {}; }; });
       await page.route("**/*", server(lang, asked));
       await page.goto("http://magpie.test/?view=providers");
-      await page.locator("#addProvider").click();
+      await openAdd(page);
       const sheet = page.locator("#addSheet");
 
       // the built-in: the key field, hidden, beside a link to the keys page
@@ -119,7 +121,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       let before = await scrolls(page);
       await box.locator("button", { hasText: w.keys }).click();
-      assert((await page.evaluate(() => window.opened)).includes(KEYS), "the keys page opened");
+      // magpie's own dialog names the page's host first; only its Open opens
+      const dlg = page.locator("dialog.action-confirm[open]");
+      await dlg.waitFor();
+      assert.equal(await dlg.locator(".link-host").textContent(), new URL(KEYS).host);
+      // (Sign in anyway opened the sign-in page itself, maybe still on its way)
+      await page.waitForTimeout(150);
+      assert(!(await page.evaluate((u) => window.opened.includes(u), KEYS)), "the keys page opened before Open");
+      await dlg.locator("button.primary", { hasText: w.open }).click();
+      await dlg.waitFor({ state: "detached" });
+      await page.waitForFunction((u) => window.opened.includes(u), KEYS);
       await field.click();
       await field.fill("made-key");
       await finish.click();
@@ -129,7 +140,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await scrolls(page), before, "nothing scrolled");
 
       // a plugin's browser way: its key way offered while it waits
-      if (!(await sheet.isVisible())) await page.locator("#addProvider").click();
+      if (!(await sheet.isVisible())) await openAdd(page);
       await sheet.locator('.tile[data-pick="CmdPlug"]').click();
       box = sheet.locator(".signing");
       await box.locator("button", { hasText: "CmdPlug (browser)" }).click();

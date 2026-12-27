@@ -57,7 +57,7 @@ func canSearchFor(p provider.Provider) bool {
 // or an AI Studio key's own Gemini (geminiKeySearches). Never with provider search Off in Settings (#1483), which
 // leaves the search APIs alone, nor with plugins/search off.
 func searchesOwn(p provider.Provider) bool {
-	if !searchServed() || settings.Shared().Searcher == "off" {
+	if !searchServed() || settings.Ref().Searcher == "off" {
 		return false
 	}
 	return provider.KimiCodeSearch(p) != "" || glmSearches(p) || wbSearches(p) || (googleAccount(p) || geminiKeySearches(p)) && searcherModel(p) != ""
@@ -83,9 +83,9 @@ func (s *Server) ownSearch(ctx context.Context, p provider.Provider, query strin
 	if provider.KimiCodeSearch(p) != "" || wbSearches(p) {
 		// a plan's service, asked with the key itself: the one magpie's
 		// own requests are set to, if any (searchBy)
-		q, ok := ownAccountOn(p)
-		if !ok {
-			return "", nil, errOwnAccountOff(p)
+		q, err := ownAccountOn(ctx, p)
+		if err != nil {
+			return "", nil, err
 		}
 		p = q
 	}
@@ -111,9 +111,9 @@ func (s *Server) searchBy(ctx context.Context, p provider.Provider, model, query
 		// the plan's service is asked with the key itself: the one
 		// magpie's own requests are set to, if any, and none other while
 		// it is off (ownAccountOn); a model's search is held in serve
-		q, ok := ownAccountOn(p)
-		if !ok {
-			return "", nil, errOwnAccountOff(p)
+		q, err := ownAccountOn(ctx, p)
+		if err != nil {
+			return "", nil, err
 		}
 		p = q
 	}

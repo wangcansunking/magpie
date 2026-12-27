@@ -105,9 +105,10 @@ const (
 func (n *notifier) send(title, body string) { n.sendAs("magpie-alert-", title, body) }
 
 func (n *notifier) sendAs(kind, title, body string) {
-	// every alert goes to Bark, Telegram, Discord, Pushover, DingTalk and
-	// ServerChan too, each that is set, whether or not the system lets this
-	// computer notify (EV_John_Liu, gandli, VersunPan, yingxianyu on X)
+	// every alert goes to Bark, Telegram, Discord, Pushover, DingTalk,
+	// ServerChan and ntfy too, each that is set, whether or not the system
+	// lets this computer notify (EV_John_Liu, gandli, VersunPan, yingxianyu,
+	// KFCMacdonald_s on X)
 	alertPush(title, body)
 	if !n.allowed() {
 		return
@@ -119,6 +120,13 @@ func (n *notifier) sendAs(kind, title, body string) {
 	}
 	if err := send(o); err != nil {
 		log.Println("notifications:", err)
+		// Windows' notification platform isn't there, or refuses it: shown
+		// as an artifact's is, its words never code
+		if runtime.GOOS == "windows" {
+			if err := gateway.ShowDesktopOSNotification(title, body); err != nil {
+				log.Println("notifications:", err)
+			}
+		}
 	}
 }
 
@@ -135,10 +143,17 @@ var clickCategory = notifications.NotificationCategory{
 	Actions: []notifications.NotificationAction{{ID: linuxClick, Title: "Open"}},
 }
 
+// bodyText keeps a Linux notification's body the text it is: there a body
+// is markup, links and pictures included, and an account's, a vendor's or
+// a folder's name is in it.
+var bodyText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
 // notice is the notification sent as id: on Linux under clickCategory.
 func notice(goos, id, title, body string) notifications.NotificationOptions {
+	title, body = gateway.NotifyWords(title, body)
 	o := notifications.NotificationOptions{ID: id, Title: title, Body: body}
 	if goos == "linux" {
+		o.Body = bodyText.Replace(body)
 		o.CategoryID = clickCategory.ID
 	}
 	return o
@@ -146,8 +161,9 @@ func notice(goos, id, title, body string) notifications.NotificationOptions {
 
 // clickView is the page a response to a notification opens, "" for none.
 // A click on an alert opens Usage; on a value masked, the 脱敏 page at the
-// request that masked it; on a sign-in alert, its provider's accounts. On a turn's end, where the user goes is their
-// agent, not magpie. On Linux only a click (linuxClick) is one: an alert
+// request that masked it; on a sign-in alert, its provider's accounts; on a
+// check-in alert, the account's card. On a turn's end, where the user goes
+// is their agent, not magpie. On Linux only a click (linuxClick) is one: an alert
 // dismissed there opened the main window, maximised if it was left so,
 // over the desktop with the focus (#2513).
 func clickView(goos string, r notifications.NotificationResponse) string {
@@ -166,6 +182,9 @@ func clickView(goos string, r notifications.NotificationResponse) string {
 	}
 	if rest, ok := strings.CutPrefix(r.ID, signInNotice); ok {
 		return signInView(rest)
+	}
+	if rest, ok := strings.CutPrefix(r.ID, checkinNotice); ok {
+		return checkinView(rest)
 	}
 	return "usage"
 }
@@ -200,7 +219,9 @@ func (h *host) watchAlerts() {
 				n.sendAs(wanNotice, title, body)
 			})
 		}()
-		// set before this run: asked now, so Settings can say if it was refused
+		// set before this run: asked now, so Settings can say if it was
+		// refused. Not for the check-in alert, on unless turned off: the
+		// Mac asks when there is one to show, as for a sign-in alert
 		if s := settings.Load(); s.UsageAlert > 0 || s.BalanceAlert > 0 || s.ResetReminder > 0 || s.TurnDoneAlert > 0 || s.MaskAlert {
 			go n.allowed()
 		}
@@ -223,6 +244,13 @@ func (h *host) watchAlerts() {
 			provider.WatchSignIns(ctx, func(a provider.SignInAlert) {
 				title, body := signInText(trayLang(settings.Shared().Lang, systemLang), a, time.Now())
 				n.sendAs(signInKind(a.Provider), title, body)
+			})
+		})
+		// accounts whose daily check-in magpie couldn't make (join_xin on X)
+		keepReaching(func(ctx context.Context) {
+			provider.WatchCheckins(ctx, func(as []provider.CheckinAlert) {
+				title, body := checkinText(trayLang(settings.Shared().Lang, systemLang), as)
+				n.sendAs(checkinKind(as), title, body)
 			})
 		})
 		// until this one hands the gateway to the new version, which

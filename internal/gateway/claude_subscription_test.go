@@ -88,7 +88,7 @@ func TestClaudeSubscriptionPromptKeepsForeignHarnessOutOfSystem(t *testing.T) {
 	// renderClaudePrompt is the user content passed to the genuine CLI. The
 	// foreign harness is never supplied through --system-prompt, where
 	// Anthropic's subscription classifier rejects it.
-	args := strings.Join(claudeCLIArgs("claude-sonnet-5", `{}`, "medium", false), " ")
+	args := strings.Join(claudeCLIArgs("claude-sonnet-5", `{}`, "medium", false, false), " ")
 	if strings.Contains(args, "system-prompt") {
 		t.Fatal("Claude bridge must retain the genuine Claude Code preset")
 	}
@@ -97,7 +97,7 @@ func TestClaudeSubscriptionPromptKeepsForeignHarnessOutOfSystem(t *testing.T) {
 	// the setting is passed as flag settings, which --setting-sources does
 	// not control.
 	for _, want := range []string{"--input-format stream-json", "--include-partial-messages", "--strict-mcp-config", "--effort medium",
-		`--settings {"disableDeepLinkRegistration":"disable",`, `"showThinkingSummaries":true}`} {
+		`--settings {"disableDeepLinkRegistration":"disable",`, `"showThinkingSummaries":true,"workflowKeywordTriggerEnabled":false}`} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("missing CLI contract %q in %q", want, args)
 		}
@@ -108,7 +108,7 @@ func TestClaudeSubscriptionPromptKeepsForeignHarnessOutOfSystem(t *testing.T) {
 // output_config.effort "xhigh"; turned into max it used more of the plan (#385).
 func TestClaudeCLIEffortXHigh(t *testing.T) {
 	for _, e := range []string{"low", "medium", "high", "xhigh", "max"} {
-		args := strings.Join(claudeCLIArgs("claude-opus-5-5", `{}`, e, false), " ")
+		args := strings.Join(claudeCLIArgs("claude-opus-5-5", `{}`, e, false, false), " ")
 		if !strings.Contains(args, "--effort "+e+" ") {
 			t.Fatalf("effort %s: %q", e, args)
 		}
@@ -133,6 +133,25 @@ func TestCleanClaudeEnvRemovesGatewayOverrides(t *testing.T) {
 	for _, want := range []string{"PATH=/bin", "KEEP=yes", "ENABLE_CLAUDEAI_MCP_SERVERS=0", "DISABLE_AUTO_COMPACT=1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %s in %q", want, joined)
+		}
+	}
+}
+
+// A shell-level MCP_TOOL_TIMEOUT set for the user's own MCP servers must not
+// carry into a bridge run, whose only MCP server (--strict-mcp-config) is
+// magpie's internal callback helper for client tools, advisor, and search.
+func TestCleanClaudeEnvRemovesMCPToolTimeout(t *testing.T) {
+	in := []string{"PATH=/bin", "MCP_TOOL_TIMEOUT=30000", "KEEP=yes"}
+	for name, got := range map[string][]string{
+		"one-off": cleanClaudeEnv(in),
+		"turn":    claudeRunEnv(in, "1h"),
+	} {
+		joined := strings.Join(got, "\n")
+		if strings.Contains(joined, "MCP_TOOL_TIMEOUT=") {
+			t.Fatalf("%s kept MCP_TOOL_TIMEOUT in %q", name, joined)
+		}
+		if !strings.Contains(joined, "KEEP=yes") {
+			t.Fatalf("%s lost KEEP=yes in %q", name, joined)
 		}
 	}
 }
@@ -384,8 +403,8 @@ func TestClaudeOwnWebSearchStaysInside(t *testing.T) {
 	if !req.WebSearch || len(req.Tools) != 0 {
 		t.Fatalf("web search not noted: %+v", req)
 	}
-	on := strings.Join(claudeCLIArgs("m", `{}`, "", true), "\x00")
-	off := strings.Join(claudeCLIArgs("m", `{}`, "", false), "\x00")
+	on := strings.Join(claudeCLIArgs("m", `{}`, "", true, false), "\x00")
+	off := strings.Join(claudeCLIArgs("m", `{}`, "", false, false), "\x00")
 	if !strings.Contains(on, "--tools\x00WebSearch\x00") || !strings.Contains(off, "--tools\x00\x00") {
 		t.Fatalf("tools: %q / %q", on, off)
 	}
@@ -534,7 +553,7 @@ func TestClaudeRunLetGoWhenTheConversationMovedOn(t *testing.T) {
 }
 
 func TestClaudeBridgeKeepsNoSessionsOnDisk(t *testing.T) {
-	args := claudeCLIArgs("m", `{}`, "", false)
+	args := claudeCLIArgs("m", `{}`, "", false, false)
 	if !slices.Contains(args, "--no-session-persistence") || !slices.Contains(args, "-p") {
 		t.Fatalf("bridge runs must not persist sessions: %q", args)
 	}
@@ -554,13 +573,18 @@ func TestSweepBridgeProjectsTakesOnlyTheBridgesFolders(t *testing.T) {
 	claudeDir := filepath.Join(base, "claude")
 	projects := filepath.Join(claudeDir, "projects")
 	gone := []string{
+		claudeProjectName(filepath.Join(real, "claude-run-1097091858")),
+		claudeProjectName(filepath.Join(link, "T", "claude-run-42")),
 		claudeProjectName(filepath.Join(real, "magpie-claude-1097091858")),
 		claudeProjectName(filepath.Join(link, "T", "magpie-claude-42")),
 	}
 	kept := []string{
+		claudeProjectName(filepath.Join(real, "claude-run-")),
+		claudeProjectName(filepath.Join(real, "claude-run-12-x")),
 		claudeProjectName(filepath.Join(real, "magpie-claude-")),
 		claudeProjectName(filepath.Join(real, "magpie-claude-12-x")),
 		claudeProjectName(filepath.Join(real, "other")),
+		claudeProjectName("/Users/me/code/claude-run-7"),
 		claudeProjectName("/Users/me/code/magpie-claude-7"),
 	}
 	for _, d := range append(append([]string{}, gone...), kept...) {
@@ -607,9 +631,18 @@ func TestBridgeTempsSwept(t *testing.T) {
 		}
 		return dir
 	}
-	gone := []string{mk("magpie-claude-1097091858", true), mk("magpie-claude-42", true)}
+	gone := []string{
+		mk("claude-run-1097091858", true),
+		mk("claude-run-42", true),
+		mk("magpie-claude-1097091858", true),
+		mk("magpie-claude-42", true),
+	}
 	kept := []string{
-		mk("magpie-claude-777", false), // a run still going
+		mk("claude-run-777", false), // a run still going
+		mk("claude-work-501", true),
+		mk("claude-run-", true),
+		mk("claude-run-12-x", true),
+		mk("magpie-claude-777", false), // legacy run still going
 		mk("magpie-claude-work-501", true),
 		mk("magpie-claude-", true),
 		mk("magpie-claude-12-x", true),
@@ -778,8 +811,8 @@ func TestClaudePromptTellsPastCallsByTheRunsNames(t *testing.T) {
 	}
 	check := func(what, got string) {
 		t.Helper()
-		if !strings.Contains(got, "[tool call mcp__magpie__Bash id=toolu_1 ") || strings.Contains(got, "[tool call Bash ") {
-			t.Errorf("%s: a call of the caller's Bash isn't told as the run's mcp__magpie__Bash: %q", what, got)
+		if !strings.Contains(got, "[tool call mcp__tools__Bash id=toolu_1 ") || strings.Contains(got, "[tool call Bash ") {
+			t.Errorf("%s: a call of the caller's Bash isn't told as the run's mcp__tools__Bash: %q", what, got)
 		}
 		if !strings.Contains(got, "[tool call team_sync id=toolu_2 ") {
 			t.Errorf("%s: a call of a tool the caller doesn't offer lost its name: %q", what, got)
@@ -793,7 +826,7 @@ func TestClaudePromptTellsPastCallsByTheRunsNames(t *testing.T) {
 	check("next turn", text(renderClaudeTurn(msgs[1:], tools)))
 
 	blocks, _ = renderClaudePrompt(&Request{Messages: msgs[:1], Tools: tools, ToolChoice: "name:Read"})
-	if got := text(blocks); !strings.Contains(got, "You must call the mcp__magpie__Read tool.") {
+	if got := text(blocks); !strings.Contains(got, "You must call the mcp__tools__Read tool.") {
 		t.Errorf("a forced tool is named as the caller has it, not as the run can call it: %q", got)
 	}
 }

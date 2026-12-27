@@ -13,7 +13,7 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
-// lileo0668 on Discord: with Settings → Privacy's subscription accounts
+// lileo0668 on Discord: with Settings → Privacy & Security's subscription accounts
 // off (#1535), OpenCode Zen Free's keyless sign-in went through, the
 // Plugins page said it was signed in, and the providers listed it nowhere
 // ("signed in, but magpie can't list it"). A plugin whose every way in is
@@ -59,7 +59,7 @@ func TestPublicPluginListedWithAccountsOff(t *testing.T) {
 		return out
 	}
 	// on, both are listed, as ever
-	if got := listed(); !got["opencode-zen-free"].IsPlugin() || !got["acme"].IsPlugin() {
+	if got := listed(); !ptrTo(got["opencode-zen-free"]).IsPlugin() || !ptrTo(got["acme"]).IsPlugin() {
 		t.Fatalf("with accounts on: %v", got)
 	}
 

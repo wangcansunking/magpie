@@ -35,7 +35,7 @@ func TestCommandCodeSubscriptionUnread(t *testing.T) {
 	oldAPI := cmdAPI
 	cmdAPI = srv.URL
 	defer func() { cmdAPI = oldAPI }()
-	if _, plan, _, _, ok := cmdSubscription(context.Background(), cmdAuth{APIKey: "k"}); ok || plan != "" {
+	if _, plan, _, _, _, ok := cmdSubscription(context.Background(), cmdAuth{APIKey: "k"}); ok || plan != "" {
 		t.Fatalf("plan %q, ok %v: want it unread", plan, ok)
 	}
 }
@@ -45,14 +45,14 @@ func TestCommandCodeSubscriptionUnread(t *testing.T) {
 // agent asking for that was refused. Another provider's is left as it is.
 func TestCommandCodeOutputCapped(t *testing.T) {
 	m := catalog.Model{ID: "deepseek/deepseek-v4-pro", Context: 1_000_000, Output: 384_000}
-	if got := entryFor(Provider{ID: CommandCodePlanID}, m, settings.Settings{}).Output; got != CommandCodeMaxOutput {
+	if got := entryFor(Provider{ID: CommandCodePlanID}, m, &settings.Settings{}).Output; got != CommandCodeMaxOutput {
 		t.Errorf("Command Code: output %d, want %d", got, CommandCodeMaxOutput)
 	}
-	if got := entryFor(Provider{ID: "deepseek"}, m, settings.Settings{}).Output; got != 384_000 {
+	if got := entryFor(Provider{ID: "deepseek"}, m, &settings.Settings{}).Output; got != 384_000 {
 		t.Errorf("deepseek: output %d, want 384000", got)
 	}
 	m.Output = 64_000
-	if got := entryFor(Provider{ID: CommandCodePlanID}, m, settings.Settings{}).Output; got != 64_000 {
+	if got := entryFor(Provider{ID: CommandCodePlanID}, m, &settings.Settings{}).Output; got != 64_000 {
 		t.Errorf("Command Code, within: output %d, want 64000", got)
 	}
 }

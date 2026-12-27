@@ -20,9 +20,6 @@ import (
 func dearFixture(t *testing.T, providers, models, groups int) {
 	sandboxHome(t)
 	resetSavings := func() {
-		savings.Lock()
-		savings.out = nil
-		savings.Unlock()
 		routingSaved.Lock()
 		routingSaved.out = nil
 		routingSaved.Unlock()
@@ -95,7 +92,7 @@ func TestSavingsPriceMembersOnceAMinute(t *testing.T) {
 		t.Fatalf("%d passes over the members in a minute's reads, want 1", n)
 	}
 	// and the figures are the ones each priced on its own gives
-	if got, want := routingSavings(now, usage.Week).Groups, sumSavings(usage.Week.Since(now), dearMembers(now), nil); len(got) != 1 || got[0].ID != "g0" || got[0].groupSaving != want["g0"] {
+	if got, want := routingSavings(now, usage.Week).Groups, sumSavings(usage.Week.Since(now), usage.Week.Until(now), dearMembers(now), nil); len(got) != 1 || got[0].ID != "g0" || got[0].groupSaving != want["g0"] {
 		t.Fatalf("week: %+v, want %+v", got, want)
 	}
 	// a minute later they are priced again
@@ -140,7 +137,7 @@ func TestDearMembersAsPricedAlone(t *testing.T) {
 		_, ms, _ := provider.FindGroup(g.Ref())
 		priced, best := 0, dear{}
 		for _, m := range ms {
-			pr, ok := m.Provider.PriceAt(set, m.Model, now)
+			pr, ok := m.Provider.PriceAt(&set, m.Model, now)
 			if !ok || pr.Input == 0 && pr.Output == 0 {
 				continue
 			}

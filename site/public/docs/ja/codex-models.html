@@ -234,6 +234,8 @@ magpie codex effort high</pre></div>
       <li><b>ChatGPT にサインインしている場合。</b> Codex は自身の OpenAI プロバイダとサインインを保ちます。magpie は <code>openai_base_url</code> で Codex をゲートウェイに向けます。Codex 自身のモデルはこれまでどおりあなたのアカウントで OpenAI に送られ、magpie のモデルが <code>/model</code> に加わります。</li>
       <li><b>サインインしていない、または API キーでサインインしている場合。</b> magpie が Codex のプロバイダになり、一覧は magpie が <code>config.toml</code> の隣に書くカタログファイル <code>magpie-models.json</code> から読まれます。</li>
     </ul>
+    <p><b>ChatGPT アプリでは、</b>magpie のモデルは Codex に表示されます。サイドバーのメニューで Codex に切り替えてください。Chat と Work には ChatGPT 独自のモデルしか表示されないことがあり、magpie はその一覧にモデルを追加できません。</p>
+    <p><b>プロバイダのモデルで「持続」を使う。</b>カスタムプロバイダや中継のモデルにこのレベルがないときは、自分でチェックを入れられます：プロバイダを開き、<span class="ui">モデル設定</span> で、そのモデルのレベルか <span class="ui">リストにないもの</span> の <span class="ui">持続</span> にチェックを入れます。モデルが Responses API で呼ばれる場合に使えます。</p>
 
     <h2 id="config"><a class="anchor" href="#config">config.toml で変わること</a></h2>
     <p>magpie は <code>~/.codex/config.toml</code> の必要なキーだけを変更します。コメント、並び順、他の設定はそのまま残ります。</p>
@@ -244,7 +246,7 @@ magpie codex effort high</pre></div>
       <tr><td><code>openai_base_url</code></td><td>ゲートウェイのアドレス。自分で設定したベース URL は残ります</td></tr>
       <tr><td><code>model_provider</code></td><td>magpie がプロバイダのときは <code>"magpie"</code></td></tr>
       <tr><td><code>model_catalog_json</code></td><td>magpie がプロバイダのときは、カタログファイル <code>magpie-models.json</code> のパス</td></tr>
-      <tr><td><code>[model_providers.magpie]</code></td><td><code>name</code>、<code>base_url</code>（ゲートウェイの <code>/v1</code>）、<code>wire_api = "responses"</code>、ゲートウェイのキー。ベンダーのキーは magpie の中に残ります</td></tr>
+      <tr><td><code>[model_providers.magpie]</code></td><td><code>name</code>、<code>base_url</code>（ゲートウェイの <code>/v1</code>）、<code>wire_api = "responses"</code>、Codex の画像ツールを使えるようにするヘッダー、ゲートウェイのキー。ベンダーのキーは magpie の中に残ります</td></tr>
     </table></div>
     <div class="code"><span class="lang">~/.codex/config.toml</span><button class="copy" data-copy="ex-cx-toml">コピー</button><pre id="ex-cx-toml">model = "deepseek/deepseek-v4-pro"
 model_provider = "magpie"
@@ -253,8 +255,9 @@ model_catalog_json = "/Users/you/.codex/magpie-models.json"
 [model_providers.magpie]
 name = "magpie"
 base_url = "http://127.0.0.1:3425/v1"
-wire_api = "responses"</pre></div>
-    <p>これは magpie がプロバイダのときの形で、テーブルにはゲートウェイのキーとヘッダーも入ります。ChatGPT にサインインしている場合は、トップレベルに <code>openai_base_url</code> と <code>model</code> だけが設定されます。<code>[model_providers.magpie]</code> テーブルは一度書かれると残ります。Codex のスレッドは開始時のプロバイダを保つので、magpie で始めたスレッドはそれがないと開き直せません。</p>
+wire_api = "responses"
+http_headers = { "x-openai-actor-authorization" = "magpie" }</pre></div>
+    <p>これは magpie がプロバイダのときの形で、テーブルにはゲートウェイのキーも入ります。ChatGPT にサインインしている場合は、トップレベルに <code>openai_base_url</code> と <code>model</code> だけが設定されます。<code>[model_providers.magpie]</code> テーブルは一度書かれると残ります。Codex のスレッドは開始時のプロバイダを保つので、magpie で始めたスレッドはそれがないと開き直せません。</p>
 
     <h3 id="restore">OpenAI のモデルに戻す</h3>
     <p>Codex の行で Codex 自身のモデルを選ぶか、<code>magpie codex default</code> を実行します。magpie は <code>model_provider</code>、<code>model_catalog_json</code>、ベース URL を取り除き、元のプロバイダとモデルを戻します。トップレベルにある自分のプロバイダは残ります。magpie で始めたスレッドは Codex が今使っているプロバイダに移されるので Codex の一覧に表示され、コピーが magpie のゴミ箱に残ります。</p>

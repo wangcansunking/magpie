@@ -23,6 +23,10 @@ type GroupPlan struct {
 	// request, and isn't asked for a preview — the rows are in their
 	// listed order.
 	Depends string `json:"depends,omitempty"`
+	// Media: no chat goes to the group, whose members make images or
+	// videos or serve speech, transcriptions, embeddings or rerank. Its
+	// rows are weighed as such a request is (candidate.media).
+	Media bool `json:"media,omitempty"`
 	// Rows are the keys and accounts in the order a request would try
 	// them, the first first; Out those it leaves out now (paused, at a
 	// cap, without the model).
@@ -41,6 +45,11 @@ type PlanRow struct {
 	Share float64 `json:"share,omitempty"`
 	// Paused: a pause rule holds the member now.
 	Paused bool `json:"paused,omitempty"`
+	// RuleOnly: the member takes only what a rule sends it.
+	RuleOnly bool `json:"ruleOnly,omitempty"`
+	// After: how much of that rule's amount is gone and when the member
+	// is back, when it has one (provider.PauseAfter).
+	After *provider.PausedAfter `json:"after,omitempty"`
 }
 
 // planFrom is the API a preview plans a request for: keys made for one
@@ -63,37 +72,62 @@ func PlanGroup(g provider.Group) GroupPlan {
 		out.Depends = "plugin"
 	}
 	ms := provider.MembersOf(g)
-	live, _ := provider.PausedOut(g, ms, "", "", time.Now())
-	memberOf := func(provID, model string) string {
+	pl := planned{dry: true, decides: g.Decides()}
+	if len(ms) == 0 {
+		// no chat goes to it: where a request for what its members make
+		// or serve would go
+		ms = provider.NoChatMembersOf(g)
+		out.Media = len(ms) > 0
+		pl.media = out.Media
+	}
+	open, paused := provider.PausedOut(g, ms, "", "", time.Now(), amountUsed)
+	live, _ := provider.RuleOnlyOut(g, open, provider.NoRules)
+	// the member a row is of: the one reached through the row's own
+	// groups first, as two groups in the group may each have the model
+	// on accounts of their own (abcd___1 on Discord), else the first
+	memberOf := func(w Weighed) string {
+		first := ""
 		for _, m := range ms {
-			if m.Provider.ID == provID && m.Model == model && len(m.Path) > 0 {
-				return m.Path[0]
+			if m.Provider.ID == w.Provider && m.Model == w.Model && len(m.Path) > 0 {
+				if slices.Equal(m.Groups(), w.Via) {
+					return m.Path[0]
+				}
+				if first == "" {
+					first = m.Path[0]
+				}
 			}
 		}
-		return ""
+		return first
 	}
 	if len(live) > 0 {
-		cs, pl := planGroupAs(g, live, planFrom, true)
+		cs, pl := planGroupFor(g, live, planFrom, pl)
 		for i, c := range cs {
 			if i >= len(pl.order) {
 				break
 			}
-			out.Rows = append(out.Rows, PlanRow{Weighed: pl.order[i], Member: cmp.Or(c.member, memberOf(pl.order[i].Provider, pl.order[i].Model))})
+			out.Rows = append(out.Rows, PlanRow{Weighed: pl.order[i], Member: cmp.Or(c.member, memberOf(pl.order[i]))})
 		}
 		for _, w := range pl.left {
 			if w.Held {
 				continue // held to the accounts the group names: the user's own choice
 			}
-			out.Out = append(out.Out, PlanRow{Weighed: w, Member: memberOf(w.Provider, w.Model)})
+			out.Out = append(out.Out, PlanRow{Weighed: w, Member: memberOf(w)})
 		}
 	}
-	for _, m := range ms {
-		if len(m.Path) == 0 || slices.ContainsFunc(live, func(l provider.Member) bool {
+	among := func(ms []provider.Member, m provider.Member) bool {
+		return slices.ContainsFunc(ms, func(l provider.Member) bool {
 			return l.Provider.ID == m.Provider.ID && l.Model == m.Model && slices.Equal(l.Path, m.Path)
-		}) {
+		})
+	}
+	for _, m := range ms {
+		if len(m.Path) == 0 || among(live, m) {
 			continue
 		}
-		out.Out = append(out.Out, PlanRow{Weighed: Weighed{Provider: m.Provider.ID, Name: m.Provider.Name, Icon: m.Provider.Icon, Model: m.Model, Kind: "provider"}, Member: m.Path[0], Paused: true})
+		row := PlanRow{Weighed: Weighed{Provider: m.Provider.ID, Name: m.Provider.Name, Icon: m.Provider.Icon, Model: m.Model, Kind: "provider"}, Member: m.Path[0], Paused: !among(open, m), RuleOnly: among(open, m)}
+		if i := slices.IndexFunc(paused, func(p provider.Paused) bool { return p.Member == m.Spelled() }); i >= 0 {
+			row.After = paused[i].After
+		}
+		out.Out = append(out.Out, row)
 	}
 	if routingOf(g.Routing) == provider.Weighted {
 		shareOut(g, out.Rows)
@@ -103,11 +137,11 @@ func PlanGroup(g provider.Group) GroupPlan {
 
 // shareOut sets each row's Share: its member's weight over those of the
 // members with a row awake, as the group's round shares requests among
-// those not resting.
+// those not resting nor signed out.
 func shareOut(g provider.Group, rows []PlanRow) {
-	seen, total := map[string]bool{}, 0
+	seen, total := map[string]bool{}, 0.0
 	for _, r := range rows {
-		if r.Rest == nil && !seen[r.Member] {
+		if r.Rest == nil && !r.SignedOut && !seen[r.Member] {
 			seen[r.Member] = true
 			total += g.MemberWeight(r.Member)
 		}
@@ -117,7 +151,7 @@ func shareOut(g provider.Group, rows []PlanRow) {
 	}
 	for i := range rows {
 		if seen[rows[i].Member] {
-			rows[i].Share = float64(g.MemberWeight(rows[i].Member)) / float64(total)
+			rows[i].Share = g.MemberWeight(rows[i].Member) / total
 		}
 	}
 }

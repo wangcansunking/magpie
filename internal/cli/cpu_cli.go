@@ -11,7 +11,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -21,7 +20,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/gateway"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 const cpuUsage = `usage: magpie cpu [<file>] [--seconds N]
@@ -104,20 +105,10 @@ func cpuCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
+	if err := appdir.WriteNew(file, prof); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("%s is there already: name another file (magpie cpu <file>)", file)
 		}
-		return err
-	}
-	if _, err := f.Write(prof); err != nil {
-		f.Close()
-		os.Remove(file)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(file)
 		return err
 	}
 	if abs, err := filepath.Abs(file); err == nil {
@@ -132,7 +123,7 @@ func cpuCmd(args []string) error {
 // pingMagpie checks that a magpie answers at base before the seconds of
 // recording are waited out.
 func pingMagpie(base string) error {
-	c := &http.Client{Timeout: 5 * time.Second}
+	c := gateway.SelfClient(5 * time.Second)
 	res, err := c.Get(base + "/")
 	if err != nil {
 		return fmt.Errorf("no magpie answers at %s, so there is nothing to profile: is magpie running? (%v)", base, err)
@@ -147,7 +138,7 @@ func pingMagpie(base string) error {
 func fetchCPU(base string, secs int) ([]byte, gateway.CPUStats, error) {
 	var st gateway.CPUStats
 	// the seconds recorded, and room for a busy machine to send it
-	c := &http.Client{Timeout: time.Duration(secs)*time.Second + 2*time.Minute}
+	c := gateway.SelfClient(time.Duration(secs)*time.Second + 2*time.Minute)
 	res, err := c.Get(base + gateway.CPUPath + "?seconds=" + url.QueryEscape(strconv.Itoa(secs)))
 	if err != nil {
 		return nil, st, fmt.Errorf("no magpie answers at %s, so there is nothing to profile: is magpie running? (%v)", base, err)

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/yetone/magpie/internal/mtls"
 	"github.com/yetone/magpie/internal/proc"
-	"github.com/yetone/magpie/internal/update"
 )
 
 // HTTPS for apps on this computer (eachg0 on X: "那些只认 HTTPS 网关的程序
@@ -263,10 +263,19 @@ func sha1Hex(der []byte) string {
 	return strings.ToUpper(hex.EncodeToString(sum[:]))
 }
 
-// trustRun runs a system tool for trusting; a test stands in for it.
+// trustRun runs a system tool for trusting; a test stands in for it. It
+// is ended after trustWait: macOS' `security` asks for the user's
+// password, and waits without end for an answer nobody gives on a locked
+// screen (#9846).
 var trustRun = func(name string, args ...string) ([]byte, error) {
-	return proc.Command(name, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), trustWait)
+	defer cancel()
+	return proc.CommandContext(ctx, name, args...).CombinedOutput()
 }
+
+// trustWait is the time the user has to answer the system's prompt to
+// trust magpie's certificate.
+const trustWait = 5 * time.Minute
 
 // platformVerifies: the system's own verifier (Apple's, Windows') takes
 // leaf for localhost, as it trusts now.
@@ -282,7 +291,7 @@ func shellWord(s string) string {
 	}) < 0 {
 		return s
 	}
-	return update.ShellQuote(s)
+	return proc.ShellQuote(s)
 }
 
 func quoteAll(args []string) []string {

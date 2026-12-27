@@ -87,6 +87,9 @@ func tuiWords(t *testing.T) (all []string, fmts map[string]bool) {
 	for _, n := range periodNames {
 		add(n)
 	}
+	for _, n := range mediaKindWords {
+		add(n)
+	}
 	for _, r := range sessRanges {
 		add(r.name)
 	}
@@ -188,7 +191,7 @@ func TestZhDateLayout(t *testing.T) {
 }
 
 func TestSpeak(t *testing.T) {
-	for in, want := range map[string]string{"zh": "zh", "zh-TW": "zh", "en": "en", "ja": "en", "de": "en", "": "en"} {
+	for in, want := range map[string]string{"zh": "zh", "zh-TW": "zh", "en": "en", "ja": "en", "de": "en", "ko": "en", "": "en"} {
 		if got := speak(in); got != want {
 			t.Errorf("speak(%q) = %q, want %q", in, got, want)
 		}

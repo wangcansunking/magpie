@@ -27,6 +27,39 @@ func TestEndpointAPIs(t *testing.T) {
 	}
 }
 
+// supported_endpoint_types, as New API and other relays write it (#2822):
+// kept apart from APIs, which would bar the model from the rest, and only
+// where it names Responses; an odd value loses nothing but itself.
+func TestFetchEndpointTypes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Write([]byte(`{"object":"list","data":[
+			{"id":"a","supported_endpoint_types":["openai","chat","responses"]},
+			{"id":"b","supported_endpoint_types":["openai-response-compact","openai-response"]},
+			{"id":"c","supported_endpoint_types":["anthropic","openai"]},
+			{"id":"d","supported_endpoint_types":"openai-response"},
+			{"id":"e","supported_endpoint_types":[1,null,{"x":1},"OpenAI-Response"]},
+			{"id":"f","supported_endpoint_types":null},
+			{"id":"g"},
+			{"id":"a","supported_endpoint_types":["openai"]}]}`))
+	}))
+	defer srv.Close()
+	ms, _, err := FetchAt(context.Background(), srv.URL+"/v1", "k", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, m := range ms {
+		got[m.ID] = strings.Join(m.Types, ",")
+		if len(m.APIs) > 0 {
+			t.Errorf("%s is held to %v", m.ID, m.APIs)
+		}
+	}
+	want := map[string]string{"a": "chat,responses", "b": "responses", "c": "", "d": "", "e": "responses", "f": "", "g": ""}
+	if !maps.Equal(got, want) {
+		t.Errorf("types %v, want %v", got, want)
+	}
+}
+
 // A list that tells each model's context window (Command Code, OpenRouter)
 // has it kept; an odd value is only left out.
 func TestFetchContextLength(t *testing.T) {
@@ -44,6 +77,42 @@ func TestFetchContextLength(t *testing.T) {
 	}
 	if len(got) != 3 || got["claude-sonnet-5"] != 1000000 || got["kimi-k3"] != 0 || got["glm-5"] != 0 {
 		t.Errorf("contexts %v", got)
+	}
+}
+
+// Vendors that declare a model's window as context_window or max_input_tokens
+// (LiteLLM #10966) have it kept when context_length is absent or invalid, with
+// context_length > context_window > max_input_tokens precedence. max_output_length
+// stays Synthetic-only (syntheticFacts, #10979) so non-Synthetic vendors keep
+// their catalog reply limit.
+func TestFetchWindowAndOutputFallbacks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Write([]byte(`{"object":"list","data":[
+		  {"id":"litellm-chat","owned_by":"openai","mode":"chat","max_input_tokens":600000,"max_output_tokens":65536},
+		  {"id":"window-only","context_window":512000,"max_output_length":16384},
+		  {"id":"precedence","context_length":1000000,"context_window":500000,"max_input_tokens":200000,"max_output_tokens":32768,"max_output_length":8192},
+		  {"id":"bad-primary","context_length":"lots","context_window":0,"max_input_tokens":256000,"max_output_tokens":1.5,"max_output_length":12000},
+		  {"id":"all-odd","context_length":-1,"context_window":1.5,"max_input_tokens":1e30,"max_output_tokens":-5,"max_output_length":"big"}
+		]}`))
+	}))
+	defer srv.Close()
+	ms, _, err := FetchAt(context.Background(), srv.URL+"/v1", "k", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][2]int{}
+	for _, m := range ms {
+		got[m.ID] = [2]int{m.Context, m.Output}
+	}
+	want := map[string][2]int{
+		"litellm-chat": {600000, 65536},
+		"window-only":  {512000, 0},
+		"precedence":   {1000000, 32768},
+		"bad-primary":  {256000, 0},
+		"all-odd":      {0, 0},
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
 

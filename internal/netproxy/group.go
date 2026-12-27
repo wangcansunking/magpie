@@ -53,7 +53,7 @@ var GroupSkip, GroupSkipMax = 30 * time.Second, 5 * time.Minute
 var GroupProbeEvery, groupProbeWait = time.Minute, 3 * time.Second
 
 // groupDial connects a measurement to a member; tests replace it.
-var groupDial = (&net.Dialer{}).DialContext
+var groupDial = func(ctx context.Context, _, addr string) (net.Conn, error) { return dialTCP(ctx, 0, addr) }
 
 // groupLog writes a group's moves; tests silence it.
 var groupLog = log.Printf
@@ -151,7 +151,7 @@ func groupMember(g settings.NamedProxy, ms []settings.NamedProxy) settings.Named
 // GroupUsing is the id of the member a request through g goes through
 // first now; "" for a proxy that isn't a group.
 func GroupUsing(g settings.NamedProxy) string {
-	ms := settings.GroupMembers(g, settings.Shared().Proxies)
+	ms := settings.GroupMembers(g, settings.Ref().Proxies)
 	if len(ms) == 0 {
 		return ""
 	}
@@ -269,13 +269,13 @@ func groupFor(req *http.Request) (settings.NamedProxy, []settings.NamedProxy, bo
 	c := choiceOf(req.Context())
 	global := c == ""
 	if global {
-		c = settings.Shared().Proxy
+		c = settings.Ref().Proxy
 	}
 	id := settings.ProxyID(c)
 	if id == "" {
 		return settings.NamedProxy{}, nil, false
 	}
-	all := settings.Shared().Proxies
+	all := settings.Ref().Proxies
 	i := slices.IndexFunc(all, func(p settings.NamedProxy) bool { return p.ID == id })
 	if i < 0 || !all[i].IsGroup() {
 		return settings.NamedProxy{}, nil, false

@@ -19,8 +19,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filelock"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 )
@@ -61,14 +63,30 @@ var own struct {
 	secrets map[string]struct{}
 }
 
+// storeAt is the key store's size and time, looked at once a request: its
+// caller is asked after some ten times over.
+var storeAt filememo.Once[storeStamp]
+
+type storeStamp struct {
+	size, mod int64
+	there     bool
+}
+
 func ownSecrets() map[string]struct{} {
-	fi, err := os.Stat(Path())
-	if err != nil {
+	path := Path()
+	st := storeAt.Get(path, func() storeStamp {
+		fi, err := os.Stat(path)
+		if err != nil {
+			return storeStamp{}
+		}
+		return storeStamp{fi.Size(), fi.ModTime().UnixNano(), true}
+	})
+	if !st.there {
 		return nil
 	}
 	own.Lock()
 	defer own.Unlock()
-	if own.secrets != nil && own.size == fi.Size() && own.mod == fi.ModTime().UnixNano() {
+	if own.secrets != nil && own.size == st.size && own.mod == st.mod {
 		return own.secrets
 	}
 	mu.Lock()
@@ -83,7 +101,7 @@ func ownSecrets() map[string]struct{} {
 			m[k.Secret] = struct{}{}
 		}
 	}
-	own.size, own.mod, own.secrets = fi.Size(), fi.ModTime().UnixNano(), m
+	own.size, own.mod, own.secrets = st.size, st.mod, m
 	return m
 }
 
@@ -91,7 +109,7 @@ func ownSecrets() map[string]struct{} {
 // send, from another gateway they move from, such as CLIProxyAPI's
 // api-keys, which are any string): what an HTTP header carries, and no
 // other key's.
-func ownSecret(secret string, keys []Key) (string, error) {
+func ownSecret(secret string, keys []Key, upstreamOK bool) (string, error) {
 	secret = strings.TrimSpace(secret)
 	if n := len(secret); n < 8 || n > 256 {
 		return "", errors.New("Use a key between 8 and 256 characters")
@@ -109,14 +127,21 @@ func ownSecret(secret string, keys []Key) (string, error) {
 			return "", errors.New("Another gateway key already has this key")
 		}
 	}
-	if upstreamKey(secret) {
-		return "", errors.New("This is one of your providers' API keys: give the gateway key a value of its own")
+	if upstreamKey(secret) && !upstreamOK {
+		return "", ErrUpstreamKey
 	}
 	return secret, nil
 }
 
+// ErrUpstreamKey is ownSecret's refusal of a value magpie sends one of
+// the user's providers, until the user says it is meant (Change.Upstream).
+var ErrUpstreamKey = errors.New("This is one of your providers' API keys: give the gateway key a value of its own")
+
 // upstreamKey: secret is a key magpie sends a provider, which a gateway
-// key handed to others must never be.
+// key handed to others shouldn't be: whoever has it can use that account
+// without magpie. It is one only when the user says so (cxzlw on Discord:
+// dsh sends one key both to magpie, for a key of its own with its own
+// redirects, and to DeepSeek straight, for web search, fetch and voice).
 func upstreamKey(secret string) bool {
 	for _, p := range provider.All() {
 		if p.Key != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(p.Key)) == 1 {
@@ -200,6 +225,26 @@ type Key struct {
 	// have it, as Admin (memoryOf). Agents on this computer use memory
 	// whatever it says.
 	Memory bool `json:"memory,omitempty"`
+	// Library lets the key write the Library's instructions and skills
+	// through the management API's /library/ routes, and nothing else
+	// there (new_niu_ma on X): AdminLocal from this computer only,
+	// AdminAny from the network too; "" for none. From the network the
+	// router's run_code asks for AdminAny too, to save a script as a skill
+	// (gateway.hubSaveWhy). A key that manages
+	// magpie doesn't get it with Admin, nor this one Admin with it: the
+	// instructions go into every agent's prompt here and a skill is what
+	// an agent runs, which managing providers and keys doesn't give. Only
+	// a key the user made themselves can have it, as Admin (libraryOf).
+	Library string `json:"library,omitempty"`
+	// Usage lets the magpie that has the key show this computer's usage and
+	// routing on its own pages (#6211): every request here, whoever made it,
+	// by its time, agent, provider, model, tokens and cost, and which member
+	// of a routing group rests, until when. Never text, folders, accounts or
+	// keys (usage.RemoteCall). It tells of other people's requests, so it is
+	// off until the user turns it on here, on this key: a sync or a restored
+	// backup doesn't bring it (Export, Restore), and only a key the user made
+	// themselves can have it, as Memory (usageOf).
+	Usage bool `json:"usage,omitempty"`
 	// Kinds lets the key's /v1/models list image, video, embedding and
 	// rerank models too without asking for them with ?kind=, as Cherry
 	// Studio is listed: for an app that can't ask and tells them from its
@@ -221,17 +266,34 @@ type Key struct {
 	// queue and go out in order, as over a provider's MaxConcurrency.
 	// 0 for no limit.
 	MaxConcurrency int `json:"maxConcurrency,omitempty"`
+	// NoQueue has none of the key's requests wait over its MaxConcurrency
+	// (hxy920830 on X: an agent's limit without the queue): one more is
+	// turned away at once with a 429.
+	NoQueue bool `json:"noQueue,omitempty"`
 	// MaxSessions is how many of the key's conversations may be active
 	// at once (gakiclin1 on X): one that had a request in the last
 	// SessionIdle. A request that would open one more is refused; one of
 	// an active conversation goes on. 0 for no limit.
 	MaxSessions int `json:"maxSessions,omitempty"`
+	// SkydiveMinutes is how long the key's Skydive sessions may go on in a
+	// day, together, of the days a "day" limit counts; one going on is
+	// ended when it is used up. 0 for no limit, but a key with a limit of
+	// another kind then gets no session, since ChatGPT doesn't say what
+	// one spends.
+	SkydiveMinutes int `json:"skydiveMinutes,omitempty"`
 	// ServiceTier is the service tier the key's OpenAI-API requests (Chat
 	// and Responses) are sent at whatever the client asked (JackyFill on
 	// X): settings.CodexTierStandard for none, "priority" (Codex's Fast)
 	// or "ultrafast"; "" follows the request.
 	ServiceTier string `json:"serviceTier,omitempty"`
-	// Redact is whether Settings › Privacy's masking applies to the key's
+	// EffortMin and EffortMax are the lowest and the highest thinking
+	// level the key's requests may use (Yi_timeL on X), levels of
+	// catalog.EffortRank, "" for no such end: a request asking above goes
+	// at the highest and one asking below, or thinking off, at the lowest
+	// (catalog.EffortRange); none is refused for it.
+	EffortMin string `json:"effortMin,omitempty"`
+	EffortMax string `json:"effortMax,omitempty"`
+	// Redact is whether Settings › Privacy & Security's masking applies to the key's
 	// requests (y0ngb1n on X): "" follows the setting, RedactOn masks them
 	// even where the setting masks nothing, RedactOff sends them as they
 	// are, for a device the user trusts. A request with no key (this
@@ -245,6 +307,12 @@ type Key struct {
 	// still sends to its pick, and a group in the group, or a provider
 	// routed its own way in it, keeps its own routing, as always.
 	Routing string `json:"routing,omitempty"`
+	// Group is the key group the key is in (Firefox on Discord: one
+	// setting for every person's key), "" for none. The keys of a group
+	// share what they may use and how (groupShared): a change to one is
+	// made to each, while each keeps its own name, value, switch and
+	// grants, and counts its own usage against the limits.
+	Group string `json:"group,omitempty"`
 }
 
 // RoutingSmart is a key's Routing for Smart: a group's own routing ""
@@ -282,7 +350,7 @@ const (
 )
 
 // CleanRedact is a key's masking setting as it is kept: "" to follow
-// Settings › Privacy, RedactOn or RedactOff.
+// Settings › Privacy & Security, RedactOn or RedactOff.
 func CleanRedact(v string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "", "follow", "global", "default", "auto":
@@ -319,6 +387,9 @@ const MaxKeyConcurrency = 1000
 // MaxKeySessions is the most MaxSessions a key may have.
 const MaxKeySessions = 1000
 
+// MaxSkydiveMinutes is the most SkydiveMinutes a key may have: a day.
+const MaxSkydiveMinutes = 24 * 60
+
 // SessionIdle is how long a conversation counts as active after its last
 // request, for a MaxSessions (a key's, a provider's accounts').
 const SessionIdle = 30 * time.Minute
@@ -352,6 +423,10 @@ type Identity struct {
 	Admin string
 	// Memory is Key.Memory, false for a key that can't have it (memoryOf).
 	Memory bool
+	// Library is Key.Library, "" for a key that can't have it (libraryOf).
+	Library string
+	// Usage is Key.Usage, false for a key that can't have it (usageOf).
+	Usage bool
 	// Kinds is Key.Kinds.
 	Kinds bool
 	// sum is the SHA-256 of the secret the request came with, so a
@@ -369,12 +444,21 @@ type Identity struct {
 	// (Key.MaxConcurrency), 0 for none; an issued key is held to its
 	// issuer's too (Issuer.MaxConcurrency).
 	MaxConcurrency int
+	// NoQueue turns away at once a request past MaxConcurrency, rather
+	// than have it wait (Key.NoQueue).
+	NoQueue bool
 	// MaxSessions is the key's own cap on conversations active at once
 	// (Key.MaxSessions), 0 for none; an issued key is held to its
 	// issuer's too.
 	MaxSessions int
+	// SkydiveMinutes is the key's own (Key.SkydiveMinutes), 0 for none
+	// set; an issued key's sessions use its issuer's up too.
+	SkydiveMinutes int
 	// ServiceTier is Key.ServiceTier.
 	ServiceTier string
+	// Efforts are the thinking levels its requests may use (Key.EffortMin
+	// and EffortMax), inside its issuer's.
+	Efforts catalog.EffortRange
 	// Redact is Key.Redact; an issued key is held on by its issuer's on.
 	Redact string
 	// Routing is Key.Routing; an issued key that sets none follows its
@@ -403,6 +487,10 @@ type Identity struct {
 	// (BeforeAgent).
 	keyAccounts []string
 	agentSet    bool
+	// judged is Judged's.
+	judged bool
+	// elsewhere is Elsewhere's.
+	elsewhere bool
 	// Spent are the key's limits of some models (Limit.Models) with
 	// nothing left, as the gateway found them for this request: their
 	// models are left out of its candidates, a routing group's members
@@ -419,13 +507,13 @@ type SpentScope struct {
 	Why string
 }
 
-// SpentOn is the spent limit that counts model ("<provider>/<model>"),
-// the one that resets last when several do.
-func (who Identity) SpentOn(model string) (SpentScope, bool) {
+// SpentOn is the spent limit that counts a model, by any id it goes by
+// (provider.CountedAs), the one that resets last when several do.
+func (who Identity) SpentOn(model provider.CountedNames) (SpentScope, bool) {
 	var out SpentScope
 	found := false
 	for _, s := range who.Spent {
-		if ModelAllowed(s.Models, model) && (!found || s.Reset.After(out.Reset)) {
+		if Counts(s.Models, model) && (!found || s.Reset.After(out.Reset)) {
 			out, found = s, true
 		}
 	}
@@ -487,20 +575,7 @@ func List() ([]Key, error) {
 	}
 	for i := range keys {
 		k := &keys[i]
-		k.Masked = ""
-		if len(k.Secret) > 8 {
-			prefix := legacyLANPrefix
-			if strings.HasPrefix(k.Secret, Prefix) {
-				prefix = Prefix
-			}
-			k.Masked = prefix + "…" + k.Secret[len(k.Secret)-6:]
-		}
-		if k.Secret != "" && !Managed(k.Secret) { // a key of the user's own: only its end
-			k.Masked = "…"
-			if len(k.Secret) >= 12 {
-				k.Masked += k.Secret[len(k.Secret)-4:]
-			}
-		}
+		k.Masked = Masked(k.Secret)
 		if k.wanRecord() {
 			k.Scope = ScopeWAN
 			k.Masked = ""
@@ -526,6 +601,23 @@ func ListWAN() ([]Key, error) {
 	return slices.DeleteFunc(keys, func(k Key) bool { return !k.wanRecord() }), err
 }
 
+// Masked is a key's secret as its row shows it, here and on the computer
+// it is used from.
+func Masked(secret string) string {
+	switch {
+	case secret == "":
+		return ""
+	case !Managed(secret): // a key of the user's own: only its end
+		if len(secret) < 12 {
+			return "…"
+		}
+		return "…" + secret[len(secret)-4:]
+	case strings.HasPrefix(secret, Prefix):
+		return Prefix + "…" + secret[len(secret)-6:]
+	}
+	return legacyLANPrefix + "…" + secret[len(secret)-6:]
+}
+
 // LANSecret is the key magpie shares the gateway on the local network with
 // (the default key ConfigureLAN made), for an agent of this computer's that
 // reaches it from beyond loopback — one in a WSL distro under NAT, whose
@@ -535,7 +627,7 @@ func LANSecret() string {
 	// not shared, the usual case, is told by the settings alone, before
 	// the lock: taken first, every agent's sync (keeping) made and locked
 	// caller-keys.json.lock, ~100 times in a start's first 20s (#1665)
-	if !settings.Shared().LAN {
+	if !settings.Ref().LAN {
 		return ""
 	}
 	mu.Lock()
@@ -585,18 +677,37 @@ func Default(secret string) bool {
 		subtle.ConstantTimeCompare([]byte(secret), []byte(s.LANKey)) == 1
 }
 
-// Export returns credentials only for the encrypted backup bundle.
+// Export returns credentials only for the encrypted backup bundle. Which
+// keys may show this computer's usage (Key.Usage) stays here.
 func Export() ([]Key, error) {
 	mu.Lock()
 	defer mu.Unlock()
-	return load()
+	keys, err := load()
+	for i := range keys {
+		keys[i].Usage = false
+	}
+	return keys, err
 }
 
 // Restore replaces the gateway credentials when restoring their settings.
+// A key may show this computer's usage after it only when it could here
+// before, with the same secret: a backup or another computer's sync never
+// turns that on (Key.Usage).
 func Restore(keys []Key) error {
 	mu.Lock()
 	defer mu.Unlock()
-	return save(slices.Clone(keys))
+	here, err := load()
+	if err != nil {
+		here = nil // unknown: off
+	}
+	keys = slices.Clone(keys)
+	for i := range keys {
+		k := &keys[i]
+		k.Usage = slices.ContainsFunc(here, func(h Key) bool {
+			return h.Usage && h.ID == k.ID && h.Secret != "" && h.Secret == k.Secret
+		})
+	}
+	return save(keys)
 }
 
 func random(n int) (string, error) {
@@ -642,6 +753,10 @@ type Change struct {
 	Admin string `json:"admin,omitempty"`
 	// Memory is what "memory-key" sets (Key.Memory).
 	Memory bool `json:"memory,omitempty"`
+	// Usage is what "usage-key" sets (Key.Usage).
+	Usage bool `json:"usage,omitempty"`
+	// Library is what "library-key" sets (CleanAdmin's levels, Key.Library).
+	Library string `json:"library,omitempty"`
 	// Kinds is what "kinds-key" sets (Key.Kinds).
 	Kinds bool `json:"kinds,omitempty"`
 	// Issues is what "issuer-key" sets: the key may issue short-lived
@@ -650,21 +765,36 @@ type Change struct {
 	// MaxConcurrency is what "concurrency-key" sets: how many requests
 	// the key may have in flight at once, 0 for no limit.
 	MaxConcurrency int `json:"maxConcurrency,omitempty"`
+	// NoQueue is what "concurrency-key" sets beside it (Key.NoQueue);
+	// nil keeps it as it is.
+	NoQueue *bool `json:"noQueue,omitempty"`
 	// MaxSessions is what "sessions-key" sets: how many conversations
 	// the key may have active at once, 0 for no limit.
 	MaxSessions int `json:"maxSessions,omitempty"`
+	// SkydiveMinutes is what "skydive-key" sets: how many minutes a day
+	// the key's Skydive sessions may go on, 0 for no limit.
+	SkydiveMinutes int `json:"skydiveMinutes,omitempty"`
 	// ServiceTier is what "tier-key" sets (Key.ServiceTier), "" to follow
 	// the request.
 	ServiceTier string `json:"serviceTier,omitempty"`
+	// EffortMin and EffortMax are what "efforts-key" sets together
+	// (Key.EffortMin): "" or any for no such end.
+	EffortMin string `json:"effortMin,omitempty"`
+	EffortMax string `json:"effortMax,omitempty"`
 	// Redact is what "redact-key" sets (Key.Redact): "", "on" or "off".
 	Redact string `json:"redact,omitempty"`
 	// Routing is what "routing-key" sets (Key.Routing), "" to follow the
 	// group's own.
 	Routing string `json:"routing,omitempty"`
+	// Group is what "group-key" sets (Key.Group), "" to leave the group.
+	Group string `json:"group,omitempty"`
 	// Secret is the value "add-key" gives the new key, one its clients
 	// already send (love1sbug on X: keys handed out from another gateway),
 	// or "rotate-key" gives the key; "" for one magpie makes.
 	Secret string `json:"secret,omitempty"`
+	// Upstream lets Secret be one of the user's providers' API keys,
+	// which is refused otherwise (ErrUpstreamKey): the app asks first.
+	Upstream bool `json:"upstream,omitempty"`
 }
 
 // Now is when Update sets or resets a limit. A variable for the tests.
@@ -702,7 +832,7 @@ func update(action string, in Change, scope string) (string, error) {
 			return "", errors.New("WAN keys use a generated key: leave the key empty")
 		}
 		if in.Secret != "" {
-			if secret, err = ownSecret(in.Secret, keys); err != nil {
+			if secret, err = ownSecret(in.Secret, keys, in.Upstream); err != nil {
 				return "", err
 			}
 		} else {
@@ -717,7 +847,22 @@ func update(action string, in Change, scope string) (string, error) {
 			secret = WANPrefix + strings.TrimPrefix(secret, Prefix)
 			k.ID, k.Scope, k.Secret, k.WANSecret = wanIDPrefix+id, ScopeWAN, "", secret
 		}
+		// made in a group (Firefox on Discord: a key for each person, set
+		// up once), it takes the group's settings from a key in it
+		g, err := CleanGroup(in.Group)
+		if err != nil {
+			return "", err
+		}
+		if g != "" {
+			if why := groupRefusal(k, false); why != "" {
+				return "", errors.New(why)
+			}
+			k.Group = g
+		}
 		keys = append(keys, k)
+		if from := groupSource(keys, g, id); from >= 0 {
+			shareGroup(keys, from, Now().Round(0))
+		}
 	} else {
 		i := slices.IndexFunc(keys, func(k Key) bool { return k.ID == in.Key })
 		if i < 0 {
@@ -726,7 +871,7 @@ func update(action string, in Change, scope string) (string, error) {
 		if (scope == ScopeWAN && !keys[i].wanRecord()) || (scope == "" && !keys[i].localScope()) {
 			return "", errors.New("Key belongs to another gateway scope")
 		}
-		defaultKey := scope == "" && (keys[i].LAN || keys[i].ID == settings.Shared().LANKeyID)
+		defaultKey := scope == "" && (keys[i].LAN || keys[i].ID == settings.Ref().LANKeyID)
 		if defaultKey {
 			keys[i].LAN = true
 		}
@@ -739,7 +884,7 @@ func update(action string, in Change, scope string) (string, error) {
 			// remember and pass on), checked as add-key's is; none, a new
 			// one magpie makes
 			if in.Secret != "" {
-				if secret, err = ownSecret(in.Secret, slices.Delete(slices.Clone(keys), i, i+1)); err != nil {
+				if secret, err = ownSecret(in.Secret, slices.Delete(slices.Clone(keys), i, i+1), in.Upstream); err != nil {
 					return "", err
 				}
 			} else {
@@ -874,17 +1019,31 @@ func update(action string, in Change, scope string) (string, error) {
 				return "", fmt.Errorf("Requests at once: a whole number from 0 to %d", MaxKeyConcurrency)
 			}
 			keys[i].MaxConcurrency = in.MaxConcurrency
+			if in.NoQueue != nil {
+				keys[i].NoQueue = *in.NoQueue
+			}
 		case "sessions-key":
 			if in.MaxSessions < 0 || in.MaxSessions > MaxKeySessions {
 				return "", fmt.Errorf("Sessions at once: a whole number from 0 to %d", MaxKeySessions)
 			}
 			keys[i].MaxSessions = in.MaxSessions
+		case "skydive-key":
+			if in.SkydiveMinutes < 0 || in.SkydiveMinutes > MaxSkydiveMinutes {
+				return "", fmt.Errorf("Skydive a day: a whole number of minutes from 0 to %d", MaxSkydiveMinutes)
+			}
+			keys[i].SkydiveMinutes = in.SkydiveMinutes
 		case "tier-key":
 			tier, err := CleanTier(in.ServiceTier)
 			if err != nil {
 				return "", err
 			}
 			keys[i].ServiceTier = tier
+		case "efforts-key":
+			r, err := catalog.CleanEffortRange(in.EffortMin, in.EffortMax)
+			if err != nil {
+				return "", err
+			}
+			keys[i].EffortMin, keys[i].EffortMax = r.Min, r.Max
 		case "routing-key":
 			routing, err := CleanRouting(in.Routing)
 			if err != nil {
@@ -913,6 +1072,9 @@ func update(action string, in Change, scope string) (string, error) {
 			if in.ReadOnly && defaultKey {
 				return "", errors.New("The sharing key is the one magpie gives agents that reach it from elsewhere, so it can't be read-only: add a key of its own for reading stats")
 			}
+			if in.ReadOnly && keys[i].Group != "" {
+				return "", errors.New("This key is in a group, whose keys use models: take it out of the group first")
+			}
 			// the extension's key is in a zip in Downloads: it connects the
 			// extension and nothing else, whatever access is asked
 			if keys[i].Browser {
@@ -922,6 +1084,8 @@ func update(action string, in Change, scope string) (string, error) {
 			if in.ReadOnly {
 				keys[i].Admin = ""
 				keys[i].Memory = false
+				keys[i].Library = ""
+				keys[i].Usage = false
 			}
 		case "admin-key":
 			// the management API changes providers, accounts and keys, so
@@ -956,6 +1120,39 @@ func update(action string, in Change, scope string) (string, error) {
 				}
 			}
 			keys[i].Memory = in.Memory
+		case "usage-key":
+			// it tells of everybody's requests here, so only a key the user
+			// made for a computer of their own can have it
+			if in.Usage {
+				switch {
+				case defaultKey:
+					return "", errors.New("The sharing key is the one magpie gives agents that reach it from elsewhere, so it can't show this computer's usage: add a key of its own for that")
+				case keys[i].Browser || keys[i].ReadOnly:
+					return "", errors.New("A read-only key, or the Magpie Browser extension's, can't show this computer's usage: add another key for that")
+				case keys[i].Issuer != "" || !keys[i].Expires.IsZero():
+					return "", errors.New("An issued key can't show this computer's usage: let a key of yours do it")
+				}
+			}
+			keys[i].Usage = in.Usage
+		case "library-key":
+			// the instructions go into every agent's prompt here, and a
+			// skill is what an agent runs: only a key the user made for it
+			// can write them
+			level, err := CleanAdmin(in.Library)
+			if err != nil {
+				return "", err
+			}
+			if level != "" {
+				switch {
+				case defaultKey:
+					return "", errors.New("The sharing key is the one magpie gives agents that reach it from elsewhere, so it can't write the Library: add a key of its own for that")
+				case keys[i].Browser || keys[i].ReadOnly:
+					return "", errors.New("A read-only key, or the Magpie Browser extension's, can't write the Library: add another key for that")
+				case keys[i].Issuer != "" || !keys[i].Expires.IsZero():
+					return "", errors.New("An issued key can't write the Library: let a key of yours do it")
+				}
+			}
+			keys[i].Library = level
 		case "on-key", "off-key":
 			keys[i].Off = action == "off-key"
 		case "remove-key":
@@ -982,10 +1179,29 @@ func update(action string, in Change, scope string) (string, error) {
 				return keys[i].WANSecret, nil
 			}
 			return keys[i].Secret, nil
+		case "group-key":
+			g, err := CleanGroup(in.Group)
+			if err != nil {
+				return "", err
+			}
+			if g != "" {
+				if why := groupRefusal(keys[i], defaultKey); why != "" {
+					return "", errors.New(why)
+				}
+			}
+			keys[i].Group = g
+			// a key joining a group takes the group's settings, from a
+			// key already in it; the first key of a group gives its own
+			if from := groupSource(keys, g, keys[i].ID); from >= 0 {
+				shareGroup(keys, from, Now().Round(0))
+			}
 		default:
 			return "", fmt.Errorf("unknown key action %q", action)
 		}
-		if defaultKey && action != "remove-key" && action != "rename-key" && action != "limit-key" && action != "reset-limit-key" && action != "models-key" && action != "aliases-key" && action != "accounts-key" && action != "mcp-key" && action != "quotas-key" && action != "kinds-key" && action != "concurrency-key" && action != "sessions-key" && action != "tier-key" && action != "routing-key" && action != "redact-key" && action != "access-key" && action != "issuer-key" && action != "admin-key" && action != "memory-key" && action != "move-key" {
+		if groupShared[action] {
+			shareGroup(keys, i, Now().Round(0))
+		}
+		if defaultKey && action != "group-key" && action != "remove-key" && action != "rename-key" && action != "limit-key" && action != "reset-limit-key" && action != "models-key" && action != "aliases-key" && action != "accounts-key" && action != "mcp-key" && action != "quotas-key" && action != "kinds-key" && action != "concurrency-key" && action != "sessions-key" && action != "skydive-key" && action != "tier-key" && action != "efforts-key" && action != "routing-key" && action != "redact-key" && action != "access-key" && action != "issuer-key" && action != "admin-key" && action != "memory-key" && action != "library-key" && action != "usage-key" && action != "move-key" {
 			mirror = &keys[i]
 		}
 	}
@@ -1296,8 +1512,23 @@ func adminOf(k Key) string {
 	return k.Admin
 }
 
+// libraryOf is the level a key really may write the Library at through
+// the management API: none for a key that can't hold it, as adminOf.
+func libraryOf(k Key) string {
+	if k.Issuer != "" || k.ReadOnly || k.Browser || !k.Expires.IsZero() || k.LAN {
+		return ""
+	}
+	return k.Library
+}
+
 // memoryOf is whether a key really may use Magpie Memory from another
 // computer: never one that can't hold it, whatever the file says.
 func memoryOf(k Key) bool {
 	return k.Memory && k.Issuer == "" && !k.ReadOnly && !k.Browser && k.Expires.IsZero() && !k.LAN
+}
+
+// usageOf is whether a key really may show this computer's usage: never
+// one that can't hold it, whatever the file says.
+func usageOf(k Key) bool {
+	return k.Usage && k.Issuer == "" && !k.ReadOnly && !k.Browser && k.Expires.IsZero() && !k.LAN
 }

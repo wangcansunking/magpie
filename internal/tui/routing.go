@@ -15,6 +15,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -240,12 +242,7 @@ func (m model) updateGroups(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.confirm = ""
-		return m, func() tea.Msg {
-			if err := provider.DeleteGroup(g.ID); err != nil {
-				return flashMsg{text: err.Error()}
-			}
-			return flashMsg{text: trf("removed %s", g.Name), ok: true}
-		}
+		return m, movedCmd(func() ([]agent.Move, error) { return agent.DeleteGroup(g.ID) }, trf("removed %s", g.Name))
 	}
 	return m, nil
 }
@@ -253,6 +250,14 @@ func (m model) updateGroups(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // pickMsg opens the model picker for a group: to add to one, or to make
 // one with its first model.
 type pickMsg struct{ group, newGroup string }
+
+// mediaKindWords say what a model of an API that is no chat is for, by its
+// gateway.MediaModel's Kind, in the Routing view's words.
+var mediaKindWords = map[string]string{
+	provider.KindImage: "image model", provider.KindVideo: "video model",
+	catalog.ServesEmbedding: "embedding model", catalog.ServesRerank: "rerank model",
+	catalog.ServesSpeech: "speech model", catalog.ServesTranscription: "transcription model",
+}
 
 // memberOptions is every model and group magpie has, but those in skip.
 func memberOptions(skip []string, self string) []agent.Option {
@@ -263,6 +268,7 @@ func memberOptions(skip []string, self string) []agent.Option {
 	g, _ := findGroup(self)
 	decides := self != "" && g.Decides()
 	if !decides {
+		seen := map[string]bool{}
 		// every model a group can be made of: those kept out of the lists
 		// agents see too (a provider kept for routing groups, a group's
 		// with listed=no, #1783), as the Routing view's picker offers
@@ -275,6 +281,14 @@ func memberOptions(skip []string, self string) []agent.Option {
 				note = tr("group") + " · " + e.Name
 			}
 			out = append(out, agent.Option{Value: e.ID, Note: note})
+			seen[e.ID] = true
+		}
+		// then the models of the APIs that are no chat, each saying what
+		// it is for, as the Routing view's picker does (cheez_ai on X)
+		for _, x := range gateway.MediaModels() {
+			if x.Offered() && !seen[x.ID] && !slices.Contains(skip, x.ID) {
+				out = append(out, agent.Option{Value: x.ID, Note: x.Name + " · " + tr(mediaKindWords[x.Kind])})
+			}
 		}
 	}
 	if self == "" || decides {
@@ -342,6 +356,20 @@ func (m *model) openClassifier(g provider.Group) {
 			}
 			items = append(items, agent.Option{Value: e.ID, Note: note})
 		}
+		// the Decisions models ticked in an OpenAI key's editor that no
+		// list of chat models has, one added by hand above all
+		// (new_niu_ma on X): the Routing view's picker lists them too
+		for _, d := range provider.OpenAIDeciders() {
+			id := d.Provider.ID + "/" + d.Model
+			if slices.ContainsFunc(items, func(o agent.Option) bool { return o.Value == id }) {
+				continue
+			}
+			note := d.Model + " · " + tr("decision model")
+			if id == g.Classifier {
+				note = "● " + tr("now") + " · " + note
+			}
+			items = append(items, agent.Option{Value: id, Note: note})
+		}
 		return items
 	}
 	m.pk = picker{
@@ -365,7 +393,8 @@ intent="a quick question" (the group's classifier=<model> tells it) · compact
 time=09:00-18:00 (22:00-08:00 runs past midnight) · days=mon-fri · tz=Asia/Shanghai (this computer's zone if none) · folders=~/work/acme,~/oss · except-folders=~/old · at=<n> for its place
 when="effort is not off" · when="tokens < 20k" · when="agent is not codex" · when=subagent · when="message contains …" · when="system matches ^You are a title"
 use-effort=low|medium|high|xhigh|max: the reasoning the model is asked for, whatever the agent asked
-or pause=<model> time=… days=… agents=… folders=… except-folders=…: the model is left out of the group then, not even a fallback`
+or pause=<model> time=… days=… agents=… folders=… except-folders=…: the model is left out of the group then, not even a fallback
+with after=100m, only once it has used that many tokens in those hours, or that day if none are given (cache-reads: cache reads count too)`
 
 // openRule asks for a rule: a new one, or rule i (from 0) typed again.
 func (m *model) openRule(g provider.Group, i int) {
@@ -485,10 +514,19 @@ func (m model) updateGroup(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.openClassifier(g)
 	case "E", "F":
 		// the model's own effort and fast mode, whatever the agent asks
-		if onRule || n == 0 || provider.IsGroupRef(g.Members[m.gsel]) {
+		if onRule || n == 0 || key == "F" && provider.IsGroupRef(g.Members[m.gsel]) {
 			return m, nil
 		}
 		id := g.Members[m.gsel]
+		if provider.IsGroupRef(id) {
+			// a group in the group: its own level here, or as it says
+			// (GroupEfforts, tmr11235 on X)
+			level := nextMemberEffort(g.GroupEffort(id))
+			return m, saveGroup(g.ID, func(g *provider.Group) error {
+				g.SetGroupEffort(id, level)
+				return nil
+			}, trf("%s set", provider.WithMemberEffort(id, level)))
+		}
 		if key == "F" {
 			fast := !g.IsFast(id)
 			said := trf("%s not fast", id)
@@ -526,7 +564,7 @@ func (m model) updateGroup(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.openAsk(ask{crumbs: []string{tr("routing"), g.Name, tr("note")}, input: in, empty: true,
 			hint: tr("shown under its name; empty clears it"),
 			onEnter: func(v string) tea.Cmd {
-				return saveGroup(g.ID, func(g *provider.Group) error { g.Note = v; return nil }, trf("%s note %s", g.Name, dash(provider.CleanNote(v))))
+				return saveGroup(g.ID, func(g *provider.Group) (err error) { g.Note, err = provider.ReadNote(v); return err }, trf("%s note %s", g.Name, dash(provider.CleanNote(v))))
 			}})
 		m.back = modeGroup
 	case "x":
@@ -729,11 +767,13 @@ func (m model) viewGroup() string {
 	b.WriteString(pad + "  " + sFaint.Render(tr("models · the first that can take a request gets it")) + "\n")
 	hits := provider.PatternHits(g)
 	memFrom, memTo, ruleFrom, ruleTo := groupWindow(len(g.Members), len(g.Rules), m.gsel, m.groupRows(g, len(hits)))
+	unruled := g.Unruled()
 	for i := memFrom; i < memTo; i++ {
 		id := g.Members[i]
-		marker, name := "  ", sText.Render(id)
+		shown := provider.WithMemberEffort(id, g.GroupEffort(id)) // a group in it at a level of its own
+		marker, name := "  ", sText.Render(shown)
 		if i == m.gsel {
-			marker, name = sCursor.Render("▸ "), sNameOn.Render(id)
+			marker, name = sCursor.Render("▸ "), sNameOn.Render(shown)
 		}
 		if g.IsUltra(id) {
 			// Ultrafast where an account offers it, as the CLI and the
@@ -746,6 +786,11 @@ func (m model) viewGroup() string {
 		}
 		if slices.Contains(g.Matched, id) {
 			name += sMuted.Render(" · " + tr("by pattern"))
+		}
+		if slices.Contains(unruled, id) {
+			name += sMuted.Render(" · "+tr("only by rule")) + sBad.Render(" · "+tr("no rule names it"))
+		} else if g.IsRuleOnly(id) {
+			name += sMuted.Render(" · " + tr("only by rule"))
 		}
 		if m.memberOff(id) {
 			name += sMuted.Render(" · " + tr("switched off: skipped until it is on again"))

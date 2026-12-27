@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"mime/multipart"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
@@ -64,13 +66,14 @@ type SearchCheck struct {
 // Providers order, as provider/model, which the gateway resolves to that
 // provider; "" when none does. It is what Settings › Models › Speech's
 // Automatic takes (audioModel). A model the user disabled is passed over.
+//
+// One unticked in its provider's editor (provider.HiddenAPIModels) is
+// passed over too, as Images' Automatic passes over a hidden image model,
+// and one its vendor no longer serves (autoAudio).
 func FirstServing(kind string) string {
-	ref := ""
-	servingEach(kind, func(r string) bool {
-		ref = r
-		return false
-	})
-	return ref
+	a := autoAudio{day: provider.EndToday()}
+	servingEach(kind, a.take)
+	return a.pick()
 }
 
 // ServingAll is every model of kind's API FirstServing takes from, in its
@@ -86,9 +89,19 @@ func ServingAll(kind string) []string {
 	return refs
 }
 
+// servingLists counts the lists servingEach went through, every
+// provider's models judged again each time (ServingLists).
+var servingLists atomic.Int64
+
+// ServingLists is how many times every provider's models were judged for
+// an API (servingEach): a test counts what one answer cost with it.
+func ServingLists() int64 { return servingLists.Load() }
+
 // servingEach calls fn with each model of kind's API a provider that is
-// on lists, in FirstServing's order, until fn says to stop.
+// on lists, in FirstServing's order, until fn says to stop. A speech model
+// that needs a voice made for it first is none of them (needsVoiceMade).
 func servingEach(kind string, fn func(ref string) bool) {
+	servingLists.Add(1)
 	off := provider.DisabledModels()
 	for _, p := range provider.All() {
 		if !p.On() || p.DecideOnly() || p.ServesNone() {
@@ -127,7 +140,13 @@ func servingEach(kind string, fn func(ref string) bool) {
 		for _, m := range p.PlanRetrieval(kind) {
 			ids = append(ids, m.ID)
 		}
+		if kind == catalog.ServesTranscription && !p.ListsOff() && p.TranscribesCodex() {
+			ids = append(ids, p.ListedModelID(provider.CodexTranscriber))
+		}
 		for _, id := range ids {
+			if kind == catalog.ServesSpeech && needsVoiceMade(p, id) {
+				continue
+			}
 			if !slices.ContainsFunc(off, func(pat string) bool { return provider.DisabledBy(pat, p.ID, id) }) {
 				if !fn(p.ID + "/" + id) {
 					return
@@ -175,23 +194,25 @@ func (s *Server) CheckPipeline(ctx context.Context, kind string) PipelineCheck {
 				if kind == PipelineSpeech {
 					c.Error = "Text to speech is off"
 				}
+			} else if speechEnded(api) {
+				c.Error = speechEndedSaid
 			}
 			return c
 		}
 		c.Model = ref
-		model := ref
 		if kind == PipelineSpeech {
-			b, _ := json.Marshal(map[string]any{"model": model, "input": "Hi.", "voice": "alloy"})
+			b, _ := json.Marshal(map[string]any{"input": "Hi.", "voice": "alloy"})
 			s.checkCall(ctx, &c, "/v1/audio/speech", "application/json", b)
+			c.Model = cmp.Or(AudioModel(api), ref) // another when ref turned out retired
 			break
 		}
 		var form bytes.Buffer
 		w := multipart.NewWriter(&form)
-		_ = w.WriteField("model", model)
 		f, _ := w.CreateFormFile("file", "silence.wav")
 		_, _ = f.Write(silentWAV(time.Second))
 		_ = w.Close()
 		s.checkCall(ctx, &c, "/v1/audio/transcriptions", w.FormDataContentType(), form.Bytes())
+		c.Model = cmp.Or(AudioModel(api), ref)
 	case PipelineSearch:
 		s.checkSearch(ctx, &c)
 		if c.Unset {
@@ -228,7 +249,7 @@ func (s *Server) checkSearch(ctx context.Context, c *PipelineCheck) {
 	for _, a := range provider.SearchAPIs() {
 		ones = append(ones, one{a.Name(), func(ctx context.Context) error { return s.checkSearchAPI(ctx, a, query) }})
 	}
-	if settings.Shared().Searcher != "off" {
+	if settings.Ref().Searcher != "off" {
 		if p, model, ok := searcher(); ok {
 			by := one{searcherName(p, model), func(ctx context.Context) error {
 				ctx, cancel := sideDeadline(context.WithValue(ctx, searchingKey{}, true), "search", searchTimeout, searchWaitMost)
@@ -236,7 +257,7 @@ func (s *Server) checkSearch(ctx context.Context, c *PipelineCheck) {
 				_, _, err := s.searchBy(ctx, p, model, query, searchEffort(p, model))
 				return err
 			}}
-			if settings.Shared().SearchFirst == settings.SearchFirstAPI {
+			if settings.Ref().SearchFirst == settings.SearchFirstAPI {
 				ones = append(ones, by)
 			} else {
 				ones = append([]one{by}, ones...)

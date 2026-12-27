@@ -13,7 +13,6 @@ import (
 	"context"
 	"encoding/json"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -120,13 +119,18 @@ func dueAlerts(qs []SubscriptionQuota, marks map[string]alertMark, pct int, bal 
 			marks[key] = alertMark{At: now, Until: resets}
 			out = append(out, QuotaAlert{Provider: q.Provider, Name: q.Name, User: q.User, Window: w.Name, Group: w.Group, Used: w.Used, ResetsAt: resets})
 		}
-		if q.Balance == "" {
+	}
+	// the balances, one account's told of once however many of its keys
+	// read it (FoldShared)
+	cards, _ := FoldShared(qs)
+	for _, q := range cards {
+		if q.Balance == "" || q.Error != "" {
 			continue
 		}
 		key := alertPrefix(q) + "b"
 		seen[key] = true
 		n, ok := BalanceNumber(q.Balance)
-		if !ok {
+		if !ok || q.AsOf != nil {
 			continue
 		}
 		if bal <= 0 || n > bal {
@@ -252,7 +256,7 @@ func BalanceNumber(s string) (float64, bool) {
 		return 0, false
 	}
 	n, err := strconv.ParseFloat(strings.ReplaceAll(s[loc[0]:loc[1]], ",", ""), 64)
-	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+	if err != nil {
 		return 0, false
 	}
 	switch rest := strings.TrimSpace(s[loc[1]:]); {
@@ -260,6 +264,9 @@ func BalanceNumber(s string) (float64, bool) {
 		n *= 1e3
 	case strings.HasPrefix(rest, "M"):
 		n *= 1e6
+	}
+	if !isAmount(n) {
+		return 0, false
 	}
 	return n, true
 }
@@ -298,6 +305,11 @@ func checkAlerts(path string, qs []SubscriptionQuota, pct int, bal float64, lead
 // windows move slowly.
 const quotaAlertEvery = 5 * time.Minute
 
+// quotaAlertsOn is whether s has an alert set that goes by the allowances.
+func quotaAlertsOn(s settings.Settings) bool {
+	return s.UsageAlert > 0 || s.BalanceAlert > 0 || s.ResetReminder > 0 || QuotaGroupAlerts()
+}
+
 // WatchQuotas reads every allowance and balance while an alert is set, and
 // hands send each one due, until ctx ends. wake, when it gets a value,
 // has it look at once (an alert just turned on).
@@ -311,7 +323,7 @@ func WatchQuotas(ctx context.Context, wake <-chan struct{}, send func(QuotaAlert
 		case <-t.C:
 		case <-wake:
 		}
-		if s := settings.Load(); s.UsageAlert > 0 || s.BalanceAlert > 0 || s.ResetReminder > 0 || QuotaGroupAlerts() {
+		if s := settings.Load(); quotaAlertsOn(s) {
 			cx, cancel := context.WithTimeout(ctx, time.Minute)
 			// what the menu bar or the background refresh read in this
 			// while stands (quota_clock.go)

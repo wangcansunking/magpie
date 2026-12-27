@@ -3,6 +3,7 @@ package gui
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -382,6 +383,31 @@ func TestSettingsRedactWordsWholeKept(t *testing.T) {
 	}
 }
 
+// Masking's one switch (hgk0x on X) is saved by the Settings page and by
+// Insights › Masking, and a page from before it, which sends no
+// maskingOff, leaves it as it was; the words under it are kept either way.
+func TestSettingsMaskingOffKept(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	h := Handler(nil, nil)
+	for _, c := range []struct {
+		body string
+		want bool
+	}{
+		{`{"theme":"dark","redact":true,"redactWords":["ABC"],"maskingOff":true}`, true},
+		{`{"theme":"light","redact":true,"redactWords":["ABC"]}`, true},
+		{`{"theme":"light","redact":true,"redactWords":["ABC"],"maskingOff":false}`, false},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/settings", strings.NewReader(c.body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("saving %s: %d %s", c.body, rec.Code, rec.Body)
+		}
+		if got := settings.Load(); got.MaskingOff != c.want || !got.Redact || !reflect.DeepEqual(got.RedactWords, []string{"ABC"}) {
+			t.Fatalf("after %s: masking off %v, secrets %v, words %v; want off %v", c.body, got.MaskingOff, got.Redact, got.RedactWords, c.want)
+		}
+	}
+}
+
 // Reduce motion (#3813) is saved by the Settings page, handed to the page
 // in boot.js so it is still from the first paint, and kept by a save from
 // a page from before it, which doesn't send it.
@@ -754,6 +780,66 @@ func TestSettingsNoGroupTokens(t *testing.T) {
 	// a body without "on" changes nothing
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/api/settings/group-tokens", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("{}: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// Settings › General › Advanced › Names open their settings (chen on
+// Discord, 12-15) is NoNameLinks in settings.json, so it outlives an
+// upgrade and is the same in the window and a browser's magpie web. It is
+// on (names open) by default; only its own route sets it, and a save of
+// the Settings page keeps it, even one that sends it.
+func TestSettingsNoNameLinks(t *testing.T) {
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
+	handler := Handler(nil, nil)
+	boot := func() string {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "/boot.js", nil))
+		return rec.Body.String()
+	}
+	if b := boot(); strings.Contains(b, "noNameLinks") {
+		t.Fatalf("on by default, but boot.js = %s", b)
+	}
+	for _, tc := range []struct {
+		path, body string
+		off        bool
+	}{
+		{"/api/settings/name-links", `{"on":false}`, true},
+		{"/api/settings", `{"theme":"light"}`, true},
+		{"/api/settings", `{"theme":"light","noNameLinks":false}`, true},
+		{"/api/settings/name-links", `{"on":true}`, false},
+		{"/api/settings", `{"theme":"dark","noNameLinks":true}`, false},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", tc.path, tc.body, rec.Code, rec.Body)
+		}
+		if s := settings.Load(); s.NoNameLinks != tc.off {
+			t.Fatalf("%s %s: NoNameLinks %v, want %v", tc.path, tc.body, s.NoNameLinks, tc.off)
+		}
+		raw, err := os.ReadFile(settings.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"noNameLinks": true`) != tc.off {
+			t.Fatalf("%s %s: settings.json = %s, want noNameLinks=%v on disk", tc.path, tc.body, raw, tc.off)
+		}
+		if strings.Contains(rec.Body.String(), `"noNameLinks":true`) != tc.off {
+			t.Fatalf("%s %s: answered %s, want noNameLinks=%v", tc.path, tc.body, rec.Body, tc.off)
+		}
+		if b := boot(); strings.Contains(b, `"noNameLinks":true`) != tc.off {
+			t.Fatalf("%s %s: boot.js = %s", tc.path, tc.body, b)
+		}
+	}
+	// a body without "on" changes nothing
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("POST", "/api/settings/name-links", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("{}: %d %s", rec.Code, rec.Body)
 	}

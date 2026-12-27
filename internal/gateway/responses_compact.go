@@ -37,7 +37,7 @@ import (
 // are the account's own (codexBody), untouched.
 //
 // Nothing else can make the sealed item — a model on Chat or Messages
-// only, a plugin's account (#7285: no plugin carries the trigger) — so
+// only, or a plugin whose capability covers only the trigger protocol — so
 // with none of those left the request is a 400 saying so, as CodexPath's
 // is for magpie's models, for the client to fall back to compacting on
 // /responses.
@@ -70,7 +70,8 @@ func unaryCompact(r *http.Request) bool {
 // a key's provider, on its own route, or a ChatGPT or Copilot account,
 // through the trigger (compactsByTrigger).
 func (s *Server) compactsUnary(p provider.Provider, model string) bool {
-	return s.carriesCompaction(p, model)
+	// Plugin capability covers the trigger protocol only, not this endpoint.
+	return !p.IsPlugin() && s.carriesCompaction(p, model)
 }
 
 // compactsByTrigger is whether a /responses/compact to p is asked on
@@ -150,7 +151,7 @@ func compactionReply(resp json.RawMessage, kept []json.RawMessage) ([]byte, bool
 
 // unaryCompactCarriers keeps of cands those compactsUnary.
 func (s *Server) unaryCompactCarriers(cands []candidate, pl planned) ([]candidate, planned, bool) {
-	return keepCandidates(cands, pl, func(c candidate) bool { return s.compactsUnary(c.p, c.model) })
+	return keepCandidates(cands, pl, func(c *candidate) bool { return s.compactsUnary(c.p, c.model) })
 }
 
 // unaryCompactError is what a /responses/compact for model is told when

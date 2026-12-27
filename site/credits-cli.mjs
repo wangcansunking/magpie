@@ -14,8 +14,9 @@
 //     public/contributors-replay.js). wrangler.jsonc's build runs it at each
 //     deploy. A commit of magpie-community/plugins counts when a version of
 //     a package it changed was published (pluginCommits); the CLI keeps a
-//     bare clone of it in .cache/plugins.git; when that can't be read, magpie's
-//     own history still goes out. An X credit links to its account only
+//     bare clone of it in .cache/plugins.git. When that can't be read, the
+//     run fails and writes nothing, so the deploy stops: a list without the
+//     plugins would take hundreds of people off the page. An X credit links to its account only
 //     when the account is in contributors-x.txt.
 //
 // The reporters a commit's body names ("Reported on X by @…") are credited
@@ -38,21 +39,23 @@
 // under. A commit author or co-author who wrote their own address is
 // credited under the GitHub account GitHub ties that address to
 // (commitLogins); the address is never written out. Names in
-// contributors-exclude.txt are never given.
+// contributors-exclude.txt are never given. A commit that only records who
+// someone is, a "contributors:" subject or one that changes these lists
+// and nothing else (credits.mjs bookkeeping), credits no one.
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { credit, everyone, thanks, wall, refKey, commitRefs, renderWall, logins, handlesOf, checkedX, replay, cards, deck, anchors, unlinked, authorKey, MAGPIE, PLUGINS } from "./credits.mjs";
+import { credit, everyone, thanks, IDENTITY_FILES, wall, refKey, commitRefs, renderWall, renderWallHead, wallData, logins, handlesOf, checkedX, replay, cards, deck, anchors, unlinked, authorKey, MAGPIE, PLUGINS } from "./credits.mjs";
 import { isMain } from "./entry.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const warn = (m) => process.stderr.write(`credits: ${m}\n`);
 
 const SEP = "\x1f", END = "\x1e";
-function log(args, gitDir) {
+export function log(args, gitDir) {
   const out = execFileSync("git", [...(gitDir ? ["--git-dir", gitDir] : []), "log", `--format=%H${SEP}%P${SEP}%an${SEP}%ae${SEP}%s${SEP}%(trailers:key=Co-authored-by,valueonly,separator=%x1d)${SEP}%D${SEP}%ct${SEP}%b${END}`, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
-  return out.split(END).map((r) => r.replace(/^\n/, "")).filter(Boolean).map((r) => {
+  const commits = out.split(END).map((r) => r.replace(/^\n/, "")).filter(Boolean).map((r) => {
     const [sha, parents, author, email, subject, co, refs, time, body] = r.split(SEP);
     return {
       sha, author, email, subject, body: body || "", time: Number(time) || 0,
@@ -65,6 +68,24 @@ function log(args, gitDir) {
       tags: (refs || "").split(", ").map((s) => s.replace(/^tag: /, "")).filter((t) => /^v\d+\.\d+\.\d+$/.test(t)),
     };
   });
+  return withFiles(commits, args, gitDir);
+}
+
+// withFiles gives each commit that touched an identity file (credits.mjs
+// IDENTITY_FILES) every file it changed, so credit() can tell a commit
+// that only records who someone is (bookkeeping) from work. Only those
+// commits are asked, two git calls in all, whatever the history's size.
+function withFiles(commits, args, gitDir) {
+  const git = (a) => execFileSync("git", [...(gitDir ? ["--git-dir", gitDir] : []), ...a], { encoding: "utf8", maxBuffer: 1 << 30 });
+  const shas = git(["log", "--format=%H", ...args, "--", ...IDENTITY_FILES.map((f) => `:(top)${f}`)]).split("\n").filter(Boolean);
+  if (!shas.length) return commits;
+  const files = new Map();
+  for (const r of git(["log", "--no-walk=unsorted", "--format=%x1e%H", "--name-only", ...shas]).split("\x1e").filter((r) => r.trim())) {
+    const [sha, ...fs] = r.split("\n").map((l) => l.trim()).filter(Boolean);
+    files.set(sha, fs);
+  }
+  for (const c of commits) if (files.has(c.sha)) c.files = files.get(c.sha);
+  return commits;
 }
 
 // --- the community plugins (magpie-community/plugins) ---
@@ -81,27 +102,61 @@ function log(args, gitDir) {
 export const PLUGINS_GIT = `https://github.com/${PLUGINS}.git`;
 export const PLUGINS_DIST = `https://raw.githubusercontent.com/${PLUGINS}/dist/index.json`;
 
+// Where the dist branch's commits are kept, beside the clone at dir. They
+// have a clone of their own because they come without files (every tarball
+// is there): in one clone, git took main's later fetches for partial ones
+// too, and its own repacking then lost dist's head, so nothing could be read
+// (12-26).
+const distOf = (dir) => dir.replace(/(\.git)?$/, "-dist.git");
+
 // The plugins' main branch in a bare clone at dir, cloned the first time
-// and fetched after, and the dist branch's commits (no files: it holds
-// every tarball); false when there is no clone to read.
+// and fetched after, and the dist branch's commits beside it; false when
+// there is no clone to read.
 export function pluginsClone(dir, src = PLUGINS_GIT) {
-  const git = (args) => execFileSync("git", args, { stdio: ["ignore", "ignore", "pipe"], timeout: 300000 });
+  const git = (args) => execFileSync("git", args, { stdio: ["ignore", "pipe", "pipe"], timeout: 300000 });
   const why = (e) => String(e.stderr || e.message).trim().split("\n")[0];
-  if (existsSync(join(dir, "HEAD"))) {
-    try { git(["--git-dir", dir, "fetch", "--quiet", src, "+refs/heads/main:refs/heads/main"]); }
-    catch (e) { warn(`${PLUGINS} not fetched (${why(e)}); its last fetch is read`); }
-  } else {
+  const keep = (at, branch, ...filter) => {
+    // one from before dist had its own is partial: made again
+    if (!filter.length && existsSync(join(at, "HEAD")) && /partialclonefilter/i.test(readFileSync(join(at, "config"), "utf8"))) rmSync(at, { recursive: true, force: true });
+    if (existsSync(join(at, "HEAD"))) {
+      try { git(["--git-dir", at, "fetch", "--quiet", "origin", `+refs/heads/${branch}:refs/heads/${branch}`]); }
+      catch (e) { warn(`${PLUGINS}'s ${branch} not fetched (${why(e)}); its last fetch is read`); }
+      return true;
+    }
     try {
-      mkdirSync(dirname(dir), { recursive: true });
-      git(["clone", "--quiet", "--bare", "--single-branch", "--branch", "main", src, dir]);
+      mkdirSync(dirname(at), { recursive: true });
+      git(["clone", "--quiet", "--bare", ...filter, "--single-branch", "--branch", branch, src, at]);
+      return true;
     } catch (e) {
-      warn(`${PLUGINS} not cloned (${why(e)})`);
+      warn(`${PLUGINS}'s ${branch} not cloned (${why(e)})`);
       return false;
     }
-  }
-  try { git(["--git-dir", dir, "-c", "remote.origin.promisor=true", "-c", "remote.origin.partialclonefilter=tree:0", "fetch", "--quiet", "--filter=tree:0", src, "+refs/heads/dist:refs/heads/dist"]); }
-  catch (e) { warn(`${PLUGINS}'s dist commits not fetched (${why(e)}); a dist version is placed by its time`); }
+  };
+  if (!keep(dir, "main")) return false;
+  if (!keep(distOf(dir), "dist", "--filter=tree:0")) warn("a dist version is placed by its time");
   return true;
+}
+
+// The plugins' released commits (pluginCommits) from the clone at dir. One
+// that can't be read is cloned again, once. Throws when they still can't be
+// read, or a package's versions can't: the wall is then not written.
+export async function readPlugins(dir, { src = PLUGINS_GIT, ...opts } = {}) {
+  const stop = (why) => Object.assign(new Error(`${PLUGINS} not read (${why}); no list is written`), { stop: true });
+  for (let again = false; ; again = true) {
+    if (!pluginsClone(dir, src)) throw stop("no clone");
+    let got;
+    try {
+      got = await pluginCommits(dir, opts);
+    } catch (e) {
+      const why = String(e.message).split("\n")[0];
+      if (again) throw stop(why);
+      warn(`${PLUGINS} not read (${why}); cloned again`);
+      for (const d of [dir, distOf(dir)]) rmSync(d, { recursive: true, force: true });
+      continue;
+    }
+    if (got.missed.length) throw stop(`no versions of ${got.missed.join(", ")}`);
+    return got;
+  }
 }
 
 // npm's versions of a package: [{ v, t (Unix seconds), head }]; [] when npm
@@ -136,9 +191,9 @@ export async function distIndex({ fetchImpl = globalThis.fetch } = {}) {
 // The plugins' released commits, each { ...commit, repo: PLUGINS, v:
 // "<folder>@<version>" }, with each release's time and the npm package of
 // each folder that is on npm (its versions link there), read from the bare
-// clone at gitDir, npm and the dist index. A package that can't be read is
-// left out, and said.
-export async function pluginCommits(gitDir, { fetchImpl = globalThis.fetch, versions = npmVersions, dist = distIndex } = {}) {
+// clone at gitDir, npm and the dist index. A package whose versions can't be
+// read, asked three times, is left out and named in missed.
+export async function pluginCommits(gitDir, { fetchImpl = globalThis.fetch, versions = npmVersions, dist = distIndex, pause = 2000 } = {}) {
   const git = (args) => execFileSync("git", ["--git-dir", gitDir, ...args], { encoding: "utf8", maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "ignore"] });
   const commits = log(["--topo-order", "--reverse", "main"], gitDir);
   const pos = new Map(commits.map((c, i) => [c.sha, i]));
@@ -154,18 +209,21 @@ export async function pluginCommits(gitDir, { fetchImpl = globalThis.fetch, vers
   }
   // each folder's package name, from its package.json on main
   const names = {};
-  for (const d of git(["ls-tree", "--name-only", "main", "packages/"]).split("\n").map((l) => l.replace(/^packages\//, "")).filter(Boolean)) {
+  for (const f of git(["ls-tree", "-r", "--name-only", "main", "packages/"]).split("\n")) {
+    const d = (f.match(/^packages\/([^/]+)\/package\.json$/) || [])[1];
+    if (!d) continue;
+    const text = git(["show", `main:${f}`]);
     try {
-      const n = JSON.parse(git(["show", `main:packages/${d}/package.json`])).name;
+      const n = JSON.parse(text).name;
       if (typeof n === "string" && n) names[d] = n;
     } catch {}
   }
   // the dist commits, oldest first: when each was made and the main commit
   // it packed
   let packs = [];
-  try {
-    packs = git(["log", "--reverse", "--format=%ct %s", "dist"]).split("\n").map((l) => l.match(/^(\d+) dist: ([0-9a-f]{7,40})$/)).filter(Boolean).map((m) => ({ t: +m[1], at: short.get(m[2].slice(0, 7)) })).filter((p) => p.at != null);
-  } catch {}
+  if (existsSync(join(distOf(gitDir), "HEAD"))) {
+    packs = execFileSync("git", ["--git-dir", distOf(gitDir), "log", "--reverse", "--format=%ct %s", "dist"], { encoding: "utf8", maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "ignore"] }).split("\n").map((l) => l.match(/^(\d+) dist: ([0-9a-f]{7,40})$/)).filter(Boolean).map((m) => ({ t: +m[1], at: short.get(m[2].slice(0, 7)) })).filter((p) => p.at != null);
+  }
   // where a version is: the commit it was made from, else the last commit
   // made by its time
   const byTime = (t) => { let k = -1; commits.forEach((c, i) => { if (c.time <= t) k = i; }); return k; };
@@ -174,9 +232,16 @@ export async function pluginCommits(gitDir, { fetchImpl = globalThis.fetch, vers
   const rel = {};
   const times = {};
   const onNpm = {};
+  const missed = [];
+  const tries = async (ask) => {
+    for (let n = 1; ; n++) {
+      try { return await ask(); } catch (e) { if (n === 3) throw e; }
+      await new Promise((go) => setTimeout(go, n * pause));
+    }
+  };
   let index = null;
   const fromDist = async (name) => {
-    if (!index) index = dist({ fetchImpl });
+    if (!index) index = tries(() => dist({ fetchImpl }));
     const doc = await index;
     return Object.entries(((doc.packages[name] || {}).versions) || {}).map(([v, m]) => ({ v, t: Math.round(Date.parse(m && m.time) / 1000) })).filter((x) => Number.isFinite(x.t));
   };
@@ -185,11 +250,12 @@ export async function pluginCommits(gitDir, { fetchImpl = globalThis.fetch, vers
     await Promise.all(list.slice(i, i + 8).map(async ([d, name]) => {
       let vs;
       try {
-        vs = (await versions(name, { fetchImpl })).map((x) => ({ ...x, at: pos.has(x.head) ? pos.get(x.head) : byTime(x.t) }));
+        vs = (await tries(() => versions(name, { fetchImpl }))).map((x) => ({ ...x, at: pos.has(x.head) ? pos.get(x.head) : byTime(x.t) }));
         if (vs.length) onNpm[d] = name;
         else vs = (await fromDist(name)).map((x) => ({ ...x, at: packed(x.t) }));
       } catch (e) {
         warn(`${name}: versions not read (${e.message}); its commits are left out`);
+        missed.push(name);
         return;
       }
       rel[d] = vs.filter((x) => x.at >= 0).sort((a, b) => a.at - b.at || a.t - b.t);
@@ -211,7 +277,7 @@ export async function pluginCommits(gitDir, { fetchImpl = globalThis.fetch, vers
     if (onNpm[pick.d]) plugins[pick.d] = onNpm[pick.d];
     out.push({ ...c, repo: PLUGINS, v: `${pick.d}@${pick.x.v}` });
   });
-  return { commits: out, times, plugins, head: commits.length ? commits.at(-1).sha : "" };
+  return { commits: out, times, plugins, missed, head: commits.length ? commits.at(-1).sha : "" };
 }
 
 // contributors-aliases.txt: "x-handle github-login" a line, an X account
@@ -533,15 +599,8 @@ async function cmdWall(out = join(here, "public", "contributors.json")) {
     }
   }
   const own = commits.filter((c) => c.v && c.parents < 2);
-  // the plugins' released commits beside magpie's; when they can't be read,
-  // magpie's own still go out
-  let plug = { commits: [], times: {}, plugins: {}, head: "" };
-  try {
-    const dir = join(here, ".cache", "plugins.git");
-    if (pluginsClone(dir)) plug = await pluginCommits(dir);
-  } catch (e) {
-    warn(`${PLUGINS} not read (${String(e.message).split("\n")[0]}); only magpie's history is listed`);
-  }
+  // the plugins' released commits beside magpie's
+  const plug = await readPlugins(join(here, ".cache", "plugins.git"));
   const released = [...own, ...plug.commits];
   const refs = released.flatMap(commitRefs);
   const issueAuthors = await authors(refs, { known: before.issueAuthors || {} });
@@ -565,7 +624,11 @@ async function cmdWall(out = join(here, "public", "contributors.json")) {
   put(out, JSON.stringify(data) + "\n");
   const dir = join(dirname(out), "contributors");
   mkdirSync(dir, { recursive: true });
-  for (const lang of ["en", "zh", "ja"]) put(join(dir, `${lang}.html`), renderWall(data, lang) + "\n");
+  for (const lang of ["en", "zh", "ja"]) {
+    put(join(dir, `${lang}.html`), renderWall(data, lang) + "\n");
+    put(join(dir, `${lang}-head.html`), renderWallHead(data, lang) + "\n");
+  }
+  put(join(dir, "wall.json"), JSON.stringify(wallData(data)) + "\n");
   put(join(dir, "replay.json"), JSON.stringify(replay(people, tags, times)) + "\n");
   // each person's card, read by cards.js; a card no one has any more goes
   const cdir = join(dir, "c");
@@ -581,5 +644,5 @@ async function cmdWall(out = join(here, "public", "contributors.json")) {
 if (isMain(import.meta.url)) {
   const [cmd, arg] = process.argv.slice(2);
   const run = cmd === "thanks" ? cmdThanks(arg) : cmd === "wall" ? cmdWall(arg) : Promise.reject(new Error("usage: credits-cli.mjs thanks <range> | wall [out]"));
-  run.catch((e) => { warn(e.message); process.exit(cmd === "wall" ? 0 : 1); });
+  run.catch((e) => { warn(e.message); process.exit(cmd === "wall" && !e.stop ? 0 : 1); });
 }

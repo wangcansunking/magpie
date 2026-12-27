@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/netguard"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -100,6 +101,9 @@ var nearHost = func(host string) bool {
 
 // dialHost dials one host:port; swapped in tests.
 var dialHost = func(ctx context.Context, hostport string) error {
+	if err := netguard.Held(hostport); err != nil {
+		return err
+	}
 	c, err := (&net.Dialer{Timeout: offlineDial}).DialContext(ctx, "tcp", hostport)
 	if err == nil {
 		c.Close()
@@ -176,7 +180,7 @@ func reachesNone(hosts []string) bool {
 // computer having no network: no connection was made, nothing answered
 // lately, and the network is down or reaches none of the other providers.
 // With no other provider to ask, and an interface up, it is c's.
-func (s *Server) offlineFailure(c candidate, status int, body []byte) bool {
+func (s *Server) offlineFailure(c *candidate, status int, body []byte) bool {
 	if status != http.StatusBadGateway || proxyDown.Match(body) || !connFailed.Match(body) {
 		return false
 	}

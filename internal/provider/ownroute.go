@@ -92,6 +92,27 @@ func ownRouteIn(entries []Entry, all []Group, agent, id string) (to, group strin
 	return own.ID, group, true
 }
 
+// OwnServes reports whether id is a bare model's id the agent's own
+// subscription in magpie serves (ownEntry), at an effort or not. magpie
+// sets the agent's model field to it for that subscription's model, as
+// Codex's own gpt-6.3-astra when a takeover ends or the sign-in is switched
+// back to ChatGPT: a record of it is that pick, not the found group of
+// the same name (#10147, agent.SetToGroup).
+func OwnServes(agent, id string) bool {
+	if agent == "" || agent == "plugin" {
+		return false
+	}
+	if i := strings.LastIndex(id, ":"); i > 0 && slices.Contains(MemberEfforts, strings.ToLower(id[i+1:])) {
+		id = id[:i]
+	}
+	return ownServesIn(providerEntries(), agent, id)
+}
+
+func ownServesIn(entries []Entry, agent, id string) bool {
+	id, bare := bareModelID(id)
+	return bare && ownEntry(entries, agent, id) != nil
+}
+
 // ownEntry is the agent's own subscription's entry for the model id: by
 // that id, else by the name vendors agree on (sameModel), as a found group
 // merges it. nil for none.
@@ -134,6 +155,21 @@ func OffSpread(agent, id string) []string {
 	return offSpreadIn(entries, groupsIn(entries), heldSettings().ModelSameAs, agent, id)
 }
 
+// BareSpread reports whether a bare model id is several providers' with no
+// group of it, found groups off: the first of them in the Providers order
+// serves it to most clients, and an agent with a subscription of its own
+// here may be refused it (OffSpread).
+func BareSpread(id string) bool {
+	if AutoGroupsOn() {
+		return false
+	}
+	if _, bare := bareModelID(id); !bare {
+		return false
+	}
+	entries := providerEntries()
+	return len(offSpreadIn(entries, groupsIn(entries), heldSettings().ModelSameAs, "", id)) > 0
+}
+
 func offSpreadIn(entries []Entry, all []Group, same map[string]string, agent, id string) []string {
 	id, _ = bareModelID(id)
 	if _, found := groupForIn(all, id); found {
@@ -146,7 +182,7 @@ func offSpreadIn(entries []Entry, all []Group, same map[string]string, agent, id
 	var out []string
 	var seen []string
 	for _, e := range entries {
-		if e.Group != "" || mergeKeyIn(e.Provider.Catalogs(), e.Provider.ID, e.Model, same) != k && e.Model != id {
+		if e.Group != "" || entryKey(e, same) != k && e.Model != id {
 			continue
 		}
 		if slices.Contains(seen, e.Provider.ID) {

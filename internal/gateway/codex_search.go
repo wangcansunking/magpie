@@ -144,6 +144,7 @@ func (s *Server) relaySearchers(r *http.Request, model string) []searchTarget {
 			keep := groupKeeps(who, g, ms)
 			ms = slices.DeleteFunc(slices.Clone(ms), func(m provider.Member) bool { return !keep[m.Provider.ID+"/"+m.Model] })
 		}
+		ms, _ = provider.RuleOnlyOut(g, ms, provider.NoRules)
 		cs, _ = s.planGroup(keyRouted(access.Caller(r.Context()), g.Live()), ms, provider.Responses)
 	} else {
 		p, bare, ok := provider.Resolve(model)
@@ -154,7 +155,7 @@ func (s *Server) relaySearchers(r *http.Request, model string) []searchTarget {
 	}
 	var out []searchTarget
 	for _, c := range cs {
-		if !accountAllowed(who, c) {
+		if !accountAllowed(who, &c) {
 			continue
 		}
 		if !upstreamSearches(c.p) || magpieSearches(r.Context(), c.p) {
@@ -187,12 +188,13 @@ func chatGPTSearchers(r *http.Request, model string) ([]provider.Provider, strin
 	}
 	all = append(all, p.AlsoOn()...)
 	var ready, later []provider.Provider
+	signedOut := provider.SignedOut() // revoked or refused its refresh (signed_out.go)
 	for _, o := range all {
 		c := candidate{p: o, model: bare, rest: o.ID}
-		if !accountAllowed(who, c) {
+		if !accountAllowed(who, &c) {
 			continue
 		}
-		if resting(c) || provider.SignInMarked(o.Account) {
+		if c.rests() || signedOut.Out(&o) {
 			later = append(later, o)
 			continue
 		}
@@ -235,7 +237,10 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			who = "OpenAI (" + on.AccountShown(on.Account.User) + "): "
 		}
 		ctx := on.Via(r.Context())
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(withModel(body, model)))
+		// the level Codex may name beside the search, within the calling
+		// key's (key_levels.go)
+		asked := s.namedWithinKeyLevels(r.Context(), body, on, model)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(withModel(asked, model)))
 		if err != nil {
 			errs = append(errs, who+err.Error())
 			continue
@@ -245,6 +250,10 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 				req.Header[k] = vs
 			}
 		}
+		if on.Account != nil {
+			// the model searched on, as the body names it
+			provider.CodexTurnModelHeader(req.Header, req.URL.Path, model)
+		}
 		if on.Account == nil {
 			// a relay is asked as Codex asks it: its originator, and its
 			// User-Agent where the provider passes it on
@@ -252,6 +261,7 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 				req.Header.Set("originator", o)
 			}
 			req.Header.Set("User-Agent", userAgentFor(on, r.Header.Get("User-Agent")))
+			orcaAsTUI(req.Header)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		// a nil body: the search is answered in JSON, not streamed

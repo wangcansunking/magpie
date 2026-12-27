@@ -155,7 +155,7 @@ func noteClaudeLimits(user string, ls []ClaudeLimit, usingOverage *bool) bool {
 		}) bool {
 			return k.kind == l.Kind
 		})
-		if i < 0 {
+		if i < 0 || !isAmount(l.Used) {
 			continue
 		}
 		k := claudeKinds[i]
@@ -163,6 +163,7 @@ func noteClaudeLimits(user string, ls []ClaudeLimit, usingOverage *bool) bool {
 		if l.ResetsAt > 0 {
 			t := time.Unix(l.ResetsAt, 0)
 			w.ResetsAt = &t
+			soundTimes(&w.ResetsAt)
 		}
 		heard = append(heard, w)
 		if st := ClaudeLimitStatus(l.Status); st != "" && l.ResetsAt > 0 {
@@ -211,7 +212,7 @@ func noteClaudeLimits(user string, ls []ClaudeLimit, usingOverage *bool) bool {
 	e.err = nil                           // a new observation supersedes the failed reading
 	c.m[key] = e
 	c.Unlock()
-	StaleAllowance("claude", user)
+	allowanceHeard(user)
 	return len(heard) > 0
 }
 

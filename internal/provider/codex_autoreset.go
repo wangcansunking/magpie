@@ -141,6 +141,46 @@ func setCodexAutoReset(user string, week, expiring bool) error {
 	return settings.Save(s)
 }
 
+// forgetCodexAccountSettings drops what the user set for the ChatGPT
+// account user, which was removed (ForgetLogin): whether it spends its
+// resets by itself (CodexAutoReset, CodexAutoResetOnly) and its own daily
+// warm-up time (CodexWarmAtOf, its zone with it). Kept, an account removed
+// long ago stayed listed under Resets and Warm up in Codex's editor, with
+// nothing there to clear it (visamzh on X). A settings file that can't be
+// read is unknown: nothing is written then (settings.Edit).
+func forgetCodexAccountSettings(user string) error {
+	user = strings.ToLower(strings.TrimSpace(user))
+	if user == "" {
+		return nil
+	}
+	has := func(s *settings.Settings) bool {
+		_, only := s.CodexAutoResetOnly[user]
+		_, own := s.CodexWarmAtOf[user]
+		return only || own || slices.Contains(s.CodexAutoReset, user)
+	}
+	if s := settings.Shared(); !has(&s) {
+		return nil // nothing set for it: no write
+	}
+	return settings.Edit(func(s *settings.Settings) error {
+		s.CodexAutoReset = slices.DeleteFunc(slices.Clone(s.CodexAutoReset), func(u string) bool { return u == user })
+		only := map[string]string{}
+		for u, c := range s.CodexAutoResetOnly {
+			if u != user {
+				only[u] = c
+			}
+		}
+		s.CodexAutoResetOnly = only
+		of := map[string]string{}
+		for u, at := range s.CodexWarmAtOf {
+			if u != user {
+				of[u] = at
+			}
+		}
+		s.CodexWarmAtOf = of
+		return nil // its zone goes as the time does (normalClockZones)
+	})
+}
+
 // SetCodexResetLead sets how many minutes before a reset about to run out
 // unused it is spent (resetLead), for every account: from
 // settings.CodexResetLeadLeast to CodexResetLeadMost, or 0 for the default
@@ -189,7 +229,7 @@ func SetCodexResetWait(hours int) error {
 // X) and the reset is still there after it. One that runs out by the
 // renewal is lost unused anyway, so it is spent.
 func waitsForWeek(week, until *time.Time, now time.Time) bool {
-	wait := settings.Shared().ResetWait()
+	wait := settings.Ref().ResetWait()
 	if wait <= 0 || week == nil || week.Round(0).Sub(now.Round(0)) > wait {
 		return false
 	}

@@ -70,11 +70,13 @@ type busyTry struct {
 func busy(status int, body []byte) bool {
 	switch {
 	case busyStatus(status):
-		return failure(status, body) == failOther && !protectionRefused(status, body) &&
+		_, refused := policyRefusal(body)
+		return failure(status, body) == failOther && !protectionRefused(status, body) && !refused &&
+			!historyRefused(status, body) &&
 			!bodyHas(body, didNotStream) &&
 			!bodyHas(body, cutVoidWords) &&
 			!queued(body)
-	case status == 429:
+	case status == 429 || concurrentLimit(status, body):
 		return failure(status, body) == failRate && !moneySaid(body) && !walled(body)
 	case demandRefused(status, wordsOf(body)):
 		// the vendor too busy for anyone just now under another status,
@@ -136,21 +138,27 @@ func busyStatus(status int) bool {
 }
 
 // noteBusy adds c to the members to ask again, once, with when its vendor
-// said it may be asked, or its rest for an overload ends.
-func noteBusy(list []busyTry, c candidate, header http.Header) []busyTry {
+// said it may be asked, or its rest for an overload ends. One whose
+// provider or reply rules out another try isn't, nor
+// one whose status the user's retry rules leave out (#10287).
+func noteBusy(list []busyTry, c *candidate, status int, header http.Header) []busyTry {
+	if c.retryInPlaceOff() || rulesOf(c.p).leftOut(status) {
+		// never asked again: its failure is the agent's (#1421)
+		return list
+	}
 	if slices.ContainsFunc(list, func(b busyTry) bool { return b.c.restKey() == c.restKey() && b.c.effort == c.effort }) {
 		return list
 	}
 	now := time.Now()
 	ready := now.Add(retryAfter(header, now))
-	if r, ok := restingOf(c); ok && overloadRested(r) && r.Until.After(ready) {
+	if r, ok := c.resting(); ok && overloadRested(r) && r.Until.After(ready) {
 		// its vendor said it is overloaded: asked again once that rest is
 		// over, longer each time (restOverload), not at the round's pause
 		// (希莉綾 on Discord: a ChatGPT account answering 529 was asked
 		// again at every round of every request)
 		ready = r.Until
 	}
-	return append(list, busyTry{c: c, ready: ready})
+	return append(list, busyTry{c: *c, ready: ready})
 }
 
 // waitsOf is how long a member may be kept for replan: its own Patience
@@ -251,7 +259,7 @@ func replan(list []busyTry, round int, waitFrom time.Time, fallback time.Duratio
 // (restOverload). Asked before that rest is over, it would be held, the
 // agent answered the 529 as the last one left (overloadHeld).
 func restsOverloaded(b busyTry) bool {
-	r, ok := restingOf(b.c)
+	r, ok := b.c.resting()
 	return ok && overloadRested(r)
 }
 
@@ -263,10 +271,11 @@ func restsOverloaded(b busyTry) bool {
 // (#9367).
 func carriedOver(list []busyTry, next []candidate) []busyTry {
 	var keep []busyTry
-	for _, b := range list {
-		asked := slices.ContainsFunc(next, func(c candidate) bool { return c.restKey() == b.c.restKey() && c.effort == b.c.effort })
-		if !asked && restsOverloaded(b) {
-			keep = append(keep, b)
+	for i := range list {
+		b := &list[i]
+		asked := someOf(next, func(c *candidate) bool { return c.restKey() == b.c.restKey() && c.effort == b.c.effort })
+		if !asked && restsOverloaded(*b) {
+			keep = append(keep, list[i:i+1]...)
 		}
 	}
 	return keep
@@ -299,7 +308,7 @@ func pauseAlive(ctx context.Context, w http.ResponseWriter, kept *keptAlive, str
 	tick := time.NewTicker(min(watchEvery, max(d, time.Millisecond)))
 	defer tick.Stop()
 	for {
-		if hw != nil && time.Since(start) >= keepHeldAfter {
+		if hw != nil && time.Since(start) >= hw.heldAfter() {
 			hw.keepAlive()
 		}
 		select {
@@ -356,11 +365,11 @@ func editsOf(moved func() bool) <-chan struct{} {
 // while the request paused before asking it again (le13ure on X). nil
 // when none of cs is a Remote magpie, for a pause that never wakes early.
 func readdressedOf(cs []candidate) func() bool {
-	if !slices.ContainsFunc(cs, func(c candidate) bool { return c.p.IsRemoteMagpie() }) {
+	if !someOf(cs, func(c *candidate) bool { return c.p.IsRemoteMagpie() }) {
 		return nil
 	}
 	return func() bool {
-		return slices.ContainsFunc(cs, func(c candidate) bool {
+		return someOf(cs, func(c *candidate) bool {
 			_, ok := provider.Readdressed(c.p)
 			return ok
 		})

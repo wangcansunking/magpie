@@ -493,7 +493,10 @@ func Compile(ir []byte) ([]byte, error) {
 	}
 	defer zeCall(drv.zeContextDestroy, hCtx)
 
-	flags := append([]byte(`--inputs_precisions="x:FP32 mask:FP32" --outputs_precisions="logits:FP32" --config PERFORMANCE_HINT="LATENCY"`), 0)
+	const inputs = `--inputs_precisions="x:FP32 mask:FP32" `
+	const outputs = `--outputs_precisions="logits:FP32" `
+	const config = `--config PERFORMANCE_HINT="LATENCY"`
+	flags := append([]byte(inputs+outputs+config), 0)
 	defer runtime.KeepAlive(ir)
 	defer runtime.KeepAlive(flags)
 	desc := zeGraphDesc{
@@ -505,7 +508,19 @@ func Compile(ir []byte) ([]byte, error) {
 	}
 	defer runtime.KeepAlive(&desc)
 	var hGraph uintptr
-	r := zeCall(drv.ddi.pfnCreate, hCtx, drv.hDevice, uintptr(unsafe.Pointer(&desc)), uintptr(unsafe.Pointer(&hGraph)))
+	create := func() uint32 {
+		return zeCall(drv.ddi.pfnCreate, hCtx, drv.hDevice, uintptr(unsafe.Pointer(&desc)), uintptr(unsafe.Pointer(&hGraph)))
+	}
+	r := create()
+	// Intel driver 32.0.100.2381 (compiler 5.3) needs explicit layouts.
+	// If the driver returned a graph, keep its build log and cleanup below.
+	if r == 0x78000004 && hGraph == 0 { // ZE_RESULT_ERROR_INVALID_ARGUMENT
+		layouts := append([]byte(inputs+`--inputs_layouts="x:CHW mask:NCHW" `+
+			outputs+`--outputs_layouts="logits:CHW" `+config), 0)
+		defer runtime.KeepAlive(layouts)
+		desc.pBuildFlags = &layouts[0]
+		r = create()
+	}
 	if r != 0 {
 		// pfnBuildLogGetString is in the table from 1.4 on; an older
 		// driver's table ends before it.
@@ -779,16 +794,16 @@ func Open(path string, s, h, k int) (*Model, error) {
 	return &Model{hd: hd, s: s, h: h, k: k, Device: info.Device}, nil
 }
 
-// Run computes logits [s, k] for x [s, h] and mask [s] on the NPU.
-func (m *Model) Run(x, mask []float32, s, h, k int) ([]float32, error) {
-	if len(x) != s*h || len(mask) != s || s != m.s || h != m.h || k != m.k {
-		return nil, errors.New("inputs of another size")
+// Run writes the logits [s, k] for x [s, h] and mask [s] to out, computed
+// on the NPU.
+func (m *Model) Run(out, x, mask []float32, s, h, k int) error {
+	if len(x) != s*h || len(mask) != s || len(out) != s*k || s != m.s || h != m.h || k != m.k {
+		return errors.New("inputs of another size")
 	}
-	out := make([]float32, s*k)
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return nil, ErrClosed
+		return ErrClosed
 	}
 	copy(unsafe.Slice(m.hd.xPtr, s*h), x)
 	copy(unsafe.Slice(m.hd.mPtr, s), mask)
@@ -801,7 +816,7 @@ func (m *Model) Run(x, mask []float32, s, h, k int) ([]float32, error) {
 	}
 	m.mu.Unlock()
 	if r != 0 {
-		return nil, zeErr("NPU execute", r)
+		return zeErr("NPU execute", r)
 	}
-	return out, nil
+	return nil
 }

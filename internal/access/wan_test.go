@@ -30,6 +30,12 @@ func TestWANKeysSeparateScopesAndLifecycle(t *testing.T) {
 	if !oka || !okb || wa.KeyID == wb.KeyID || a == b || !strings.HasPrefix(a, WANPrefix) {
 		t.Fatal("WAN keys lack distinct authenticated identities")
 	}
+	if _, err := UpdateWAN("add-key", Change{Name: "Grouped", Group: "Local"}); err == nil {
+		t.Fatal("WAN key created in a local key group")
+	}
+	if _, err := UpdateWAN("group-key", Change{Key: wa.KeyID, Group: "Local"}); err == nil {
+		t.Fatal("WAN key joined a local key group")
+	}
 	for _, secret := range []string{"", "magpie", "magpie-codex", local, WANPrefix + "invalid", a + "x"} {
 		if _, ok := AuthenticateWAN(secret); ok {
 			t.Fatal("WAN accepted a non-WAN credential")

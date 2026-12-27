@@ -26,7 +26,7 @@ import (
 // one asked to be spoken HTTP/1.1 to (HTTP1) is, at its own hosts alone;
 // one whose turns go over the Responses WebSocket (Socket) has them go
 // there, at its Responses URL alone (SocketTurn).
-func (p Provider) Via(ctx context.Context) context.Context {
+func (p *Provider) Via(ctx context.Context) context.Context {
 	ctx = netproxy.With(ctx, p.ProxyChoiceFor(p.modelOf(ctx)))
 	if p.InsecureTLS && p.TakesInsecureTLS() {
 		ctx = netproxy.WithUncheckedTLS(ctx, p.UncheckedHosts()...)
@@ -53,7 +53,7 @@ func (p Provider) Via(ctx context.Context) context.Context {
 			ctx = netproxy.WithClientCert(ctx, cert, key, ca, p.ServerPin, hosts...)
 		}
 	}
-	return withSocket(ctx, p)
+	return withSocket(ctx, *p)
 }
 
 // ProxyChoice is the proxy requests made on the provider's behalf go
@@ -63,7 +63,7 @@ func (p Provider) Via(ctx context.Context) context.Context {
 // else the provider's (Proxy); "" follows the global one. An account in
 // use beside the agent's own is made afresh by some agents (AlsoOn),
 // without the provider's settings: those are read from providers.json.
-func (p Provider) ProxyChoice() string {
+func (p *Provider) ProxyChoice() string {
 	if p.Account == nil {
 		if v := p.AccountProxies[keyID(p.Key)]; p.Key != "" && v != "" {
 			return v
@@ -142,14 +142,18 @@ func ViaSignedIn(ctx context.Context, id string) context.Context {
 	return Via(ctx, id)
 }
 
-func storedPicks(id string) (Provider, bool) {
-	for _, p := range storedFile().Providers {
+func storedPicks(id string) (*Provider, bool) {
+	for _, p := range storedProviders() {
 		if p.ID == id {
 			return p, true
 		}
 	}
-	return Provider{}, false
+	return &notStored, false
 }
+
+// notStored is what storedPicks answers for an id providers.json has
+// nothing of. Read only, as what it answers for any other is.
+var notStored Provider
 
 // accountKey is how an account is known in AccountProxies: its name as the
 // accounts list shows it, in lower case, as accounts are told apart.
@@ -265,7 +269,7 @@ type ProxyUse struct {
 func ProxyUses(id string) []ProxyUse {
 	ref := settings.ProxyRef(id)
 	var out []ProxyUse
-	for _, p := range storedFile().Providers {
+	for _, p := range storedProviders() {
 		name := p.Name
 		if name == "" {
 			name = p.ID
@@ -313,21 +317,27 @@ func ProxyGone(p Provider) string {
 	if n := gone(p.Proxy); n != "" {
 		return n
 	}
-	keys := slices.Sorted(maps.Keys(p.AccountProxies))
-	for _, k := range keys {
-		if n := gone(p.AccountProxies[k]); n != "" {
-			return n
+	if n := firstGone(p.AccountProxies, "", gone); n != "" {
+		return n
+	}
+	return firstGone(settings.Ref().ModelProxies, p.ID+"/", gone)
+}
+
+// firstGone is gone of the first value of m, by key, of those whose key
+// starts with prefix, that gone names. Looked through as they are rather
+// than sorted first: sorting made a list of each map's keys for every
+// provider of every Providers refresh, with nothing missing.
+func firstGone(m map[string]string, prefix string, gone func(string) string) string {
+	key, name := "", ""
+	for k, v := range m {
+		if (name != "" && k >= key) || !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if n := gone(v); n != "" {
+			key, name = k, n
 		}
 	}
-	own := settings.Shared().ModelProxies
-	for _, k := range slices.Sorted(maps.Keys(own)) {
-		if strings.HasPrefix(k, p.ID+"/") {
-			if n := gone(own[k]); n != "" {
-				return n
-			}
-		}
-	}
-	return ""
+	return name
 }
 
 // ViaRemoteMagpieAt is ctx for a request to u made on behalf of the

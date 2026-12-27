@@ -9,6 +9,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -54,13 +55,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, asked));
         await page.goto("http://magpie.test/?view=providers");
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         const sheet = page.locator("#addSheet");
         await sheet.locator(".kind b", { hasText: w.section }).waitFor();
         const row = sheet.locator('.tile[data-pick="Lemon"]');
-        // the plugin's own picture
-        const img = row.locator('.ic img[src="/api/icons/0123456789abcdef.svg"]');
+        // the plugin's own picture; src is relative since #8015, so the
+        // resolved address is compared
+        const img = row.locator(".ic img");
         await img.waitFor();
+        assert.equal(await img.evaluate((i) => i.src.slice(location.origin.length)), "/api/icons/0123456789abcdef.svg");
         await page.waitForFunction((e) => e.complete && e.naturalWidth > 0, await img.elementHandle());
 
         await row.click();

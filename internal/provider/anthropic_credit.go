@@ -29,10 +29,14 @@ var anthropicOwnHosts = map[string]bool{"api.anthropic.com": true}
 
 // RefusalHint is what magpie says after a vendor's refusal of p's request,
 // when it knows what the user can do about it: a key at Anthropic's own
-// API out of credit (NoCreditHint), or a ClinePass key Cline doesn't take
+// API out of credit (NoCreditHint), an account its vendor suspended or xAI
+// turns away (TurnedAwayHint), or a ClinePass key Cline doesn't take
 // (ClineKeyHint). "" when it knows nothing to add.
-func (p Provider) RefusalHint(status int, body []byte) string {
+func (p *Provider) RefusalHint(status int, body []byte) string {
 	if hint := p.NoCreditHint(status, body); hint != "" {
+		return hint
+	}
+	if hint := p.TurnedAwayHint(status, body); hint != "" {
 		return hint
 	}
 	return p.clineKeyRefused(status)
@@ -43,7 +47,7 @@ func (p Provider) RefusalHint(status int, body []byte) string {
 // any other reply or provider. A relay passing the same words on speaks of
 // its own upstream's credit, and a Claude subscription's account isn't
 // paid from a Console organization's: neither is told it.
-func (p Provider) NoCreditHint(status int, body []byte) string {
+func (p *Provider) NoCreditHint(status int, body []byte) string {
 	if status != http.StatusBadRequest || p.Account != nil || !anthropicOwnHosts[HostOf(p.Base(Anthropic))] {
 		return ""
 	}

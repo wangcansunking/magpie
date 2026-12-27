@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/lazyre"
@@ -194,13 +195,13 @@ func genBase(agent string) string {
 
 // catalogShown is provider.CatalogFor's shown list for the agent a model
 // list is asked for, and that agent: a generation's list holds the run's
-// models only.
+// models only. Read only: it is the list kept (provider.ShownFor).
 func catalogShown(agent string) (string, []provider.Entry) {
 	base, tok, marked := strings.Cut(agent, genListMark)
-	shown, _ := provider.CatalogFor(base)
 	if !marked {
-		return base, shown
+		return base, provider.ShownFor(base)
 	}
+	shown, _ := provider.CatalogFor(base)
 	if r := genActive.Load(); r != nil && r.tok == tok && r.models != nil {
 		shown = slices.DeleteFunc(shown, func(e provider.Entry) bool { return !slices.Contains(r.models, e.ID) })
 	}
@@ -447,7 +448,7 @@ func Generate(req GenRequest) (GenResult, error) {
 	b := make([]byte, 8)
 	rand.Read(b)
 	tok := hex.EncodeToString(b)
-	root, err := os.MkdirTemp("", genRootMark)
+	root, err := appdir.MkdirTemp("", genRootMark)
 	if err != nil {
 		return GenResult{}, err
 	}
@@ -700,11 +701,11 @@ func genFiles(run *genRun) ([]GenFile, error) {
 // genClean checks nothing of this computer's is in the files: the run's
 // own address, key or home left in them (a spelling of them the agent
 // writes that wasn't put back), this magpie's own address or a key of its
-// own (the sharing key, WSL's, the gateway's token) that isn't the
+// own (the sharing key, WSL's, the local key, the gateway's token) that isn't the
 // caller's.
 func genClean(files []GenFile, run *genRun, gw string, req GenRequest) error {
 	var secrets []string
-	for _, s := range []string{access.LANSecret(), gateway.WSLKeyMade(), gateway.Token} {
+	for _, s := range []string{access.LANSecret(), gateway.WSLKeyMade(), gateway.LocalKeyMade(), gateway.Token} {
 		if len(s) >= 8 && s != req.Key {
 			secrets = append(secrets, s)
 		}

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -38,9 +39,18 @@ type localIDs struct {
 	own   map[string]string // the id it is listed by → own id
 }
 
+// sharedModelIDs returns ModelIDs from the held settings during a Hold so a
+// freshly written settings.json is not re-read from disk for every model.
+func sharedModelIDs() map[string]string {
+	if s := heldSettingsRef(); s != nil {
+		return s.ModelIDs
+	}
+	return settings.SharedModelIDs()
+}
+
 // modelIDsOf are the ids the user gave the provider pid's models.
 func modelIDsOf(pid string) localIDs {
-	return idsIn(settings.SharedModelIDs(), pid)
+	return idsIn(sharedModelIDs(), pid)
 }
 
 func idsIn(all map[string]string, pid string) localIDs {
@@ -147,15 +157,15 @@ func (l localIDs) ids(set map[string]bool) map[string]bool {
 // own: every provider with a chat list of its own, a key's, an account's
 // or a plugin's. A provider that only decides (DecideOnly) lists Jev's
 // models and nothing else.
-func (p Provider) takesModelIDs() bool { return !p.DecideOnly() }
+func (p *Provider) takesModelIDs() bool { return !p.DecideOnly() }
 
 // TakesModelIDs is whether p's models can be listed by ids the user gives
 // them (SetModelID).
-func (p Provider) TakesModelIDs() bool { return p.takesModelIDs() }
+func (p *Provider) TakesModelIDs() bool { return p.takesModelIDs() }
 
 // ids are the ids the user gave p's models, none for a provider that
 // takes none.
-func (p Provider) ids() localIDs {
+func (p *Provider) ids() localIDs {
 	if !p.takesModelIDs() {
 		return localIDs{}
 	}
@@ -164,8 +174,17 @@ func (p Provider) ids() localIDs {
 
 // OwnModelID is the provider's own id of its model listed as model: the
 // id the vendor is asked for it by, the same as model unless the user
-// lists it by another (SetModelID).
-func (p Provider) OwnModelID(model string) string { return p.ids().ownOf(model) }
+// lists it by another (SetModelID). One the user gave no id is told from
+// the settings' map as it is: the Providers page asks this of every model
+// it lists, and few have one.
+func (p *Provider) OwnModelID(model string) string {
+	if all := sharedModelIDs(); len(all) == 0 {
+		return model
+	} else if _, given := all[p.ID+"/"+model]; !given {
+		return model
+	}
+	return p.ids().ownOf(model)
+}
 
 // OwnModelIDs is OwnModelID with pid's model ids read once, for a ledger
 // scan whose records all keep the ids their providers list them by
@@ -173,16 +192,59 @@ func OwnModelIDs(pid string) func(string) string { return modelIDsOf(pid).ownOf 
 
 // ListedModelID is the id p lists its model of its own id own by: the one
 // the user gave it, else own.
-func (p Provider) ListedModelID(own string) string {
+func (p *Provider) ListedModelID(own string) string {
 	if local, ok := p.ids().local[own]; ok {
 		return local
 	}
 	return own
 }
 
+// listedFor is the id p lists the model by that a request names as model,
+// where it lists it by another: the one the user gave it for the vendor's
+// own (SetModelID), a family's for its id at a level (effort_variants.go,
+// LevelInID), and the one it has now for one a plugin listed it by before
+// (plugin_former.go). A request may name a model by any of them, and what
+// the user said of the model, disabled or unticked, they said of the id
+// they see. It is model itself for an id p lists, and one it knows nothing
+// of. The case is ignored where a vendor may ignore it too.
+func (p *Provider) listedFor(model string) string {
+	if l := p.givenID(p.nowListedAs(model)); l != model {
+		return l
+	}
+	base, _ := p.LevelInID(model)
+	if base == "" {
+		return model
+	}
+	if x := p.relayFamilies(); x != nil && x.by[base] != nil {
+		if _, folded := p.family(base); !folded {
+			return model // listed beside the family's others, as it is
+		}
+	}
+	return p.givenID(base)
+}
+
+// givenID is the id the user gave p's model id (SetModelID), the vendor's
+// own id in whatever case it is written, or id itself.
+func (p *Provider) givenID(id string) string {
+	ids := p.ids()
+	if _, ok := ids.own[id]; ok {
+		return id // an id the user gave: that model's, whoever's it was
+	}
+	if l, ok := ids.local[id]; ok {
+		return l
+	}
+	listed := ""
+	for own, l := range ids.local {
+		if strings.EqualFold(own, id) && (listed == "" || l < listed) {
+			listed = l
+		}
+	}
+	return cmp.Or(listed, id)
+}
+
 // ModelIDs are the ids the user lists p's models by, from each one to the
 // provider's own id of it.
-func (p Provider) ModelIDs() map[string]string {
+func (p *Provider) ModelIDs() map[string]string {
 	out := map[string]string{}
 	for local, own := range p.ids().own {
 		out[local] = own
@@ -193,7 +255,7 @@ func (p Provider) ModelIDs() map[string]string {
 // rawIDs are the ids of the models the provider itself lists for chat,
 // before any is listed by another id, and those the user picked that its
 // list doesn't have (typed in, or not fetched yet).
-func (p Provider) rawIDs() map[string]bool {
+func (p *Provider) rawIDs() map[string]bool {
 	out := map[string]bool{}
 	for _, m := range p.available() {
 		out[m.ID] = true
@@ -354,7 +416,7 @@ func moveModelRefs(pid, from, to string, account bool) error {
 	}
 	if i >= 0 {
 		q := &f.Providers[i]
-		q.Models, q.PickedFrom, q.Delisted = moved(q.Models), moved(q.PickedFrom), moved(q.Delisted)
+		q.Models, q.PickedFrom, q.Delisted, q.ByHand = moved(q.Models), moved(q.PickedFrom), moved(q.Delisted), moved(q.ByHand)
 		for i := range q.RateWindows {
 			q.RateWindows[i].Models = moved(q.RateWindows[i].Models)
 		}
@@ -363,6 +425,9 @@ func moveModelRefs(pid, from, to string, account bool) error {
 		}
 		for k, ms := range q.AccountModelsSeen {
 			q.AccountModelsSeen[k] = moved(ms)
+		}
+		for k, ms := range q.AccountAdded {
+			q.AccountAdded[k] = moved(ms)
 		}
 		if n, ok := q.Contexts[from]; ok {
 			if _, has := q.Contexts[to]; !has {
@@ -387,7 +452,7 @@ func moveModelRefs(pid, from, to string, account bool) error {
 		}
 		return m
 	}
-	mapModelRefs(&f, ref)
+	mapModelRefs(&f, ref, true)
 	return store(f)
 }
 

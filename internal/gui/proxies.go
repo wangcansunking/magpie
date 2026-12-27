@@ -46,7 +46,7 @@ type savedProxyJSON struct {
 }
 
 type proxyUseJSON struct {
-	Where    string `json:"where,omitempty"` // "global", "plugins" or "updates"; else a provider
+	Where    string `json:"where,omitempty"` // "global", "plugins", "updates" or "sync"; else a provider
 	Provider string `json:"provider,omitempty"`
 	Account  string `json:"account,omitempty"`
 	Shown    string `json:"shown,omitempty"` // Account by its name (provider.ProxyUse)
@@ -127,6 +127,9 @@ func savedProxies() []savedProxyJSON {
 		if strings.TrimSpace(cur.UpdateProxy) == ref {
 			row.Uses = append(row.Uses, proxyUseJSON{Where: "updates"})
 		}
+		if strings.TrimSpace(cur.SyncProxy) == ref {
+			row.Uses = append(row.Uses, proxyUseJSON{Where: "sync"})
+		}
 		for _, u := range provider.ProxyUses(p.ID) {
 			row.Uses = append(row.Uses, proxyUseJSON{Provider: u.Provider, Account: u.Account, Shown: u.Shown, Model: u.Model})
 		}
@@ -159,6 +162,10 @@ type proxyIn struct {
 	// Choice is a proxy as a sign-in or a provider picks it, tested in
 	// place of a saved or typed one (testChoice)
 	Choice *string `json:"choice"`
+	// Custom is a provider's own Custom proxy as typed in its editor:
+	// URL with its login in User and Pass (never in an address the page
+	// sends), checked as the provider's Save checks it (customTest)
+	Custom bool `json:"custom"`
 	// Agent and Site are the sign-in a Choice is tested for: the hosts
 	// it reaches are asked through the choice too (provider.SignInHosts)
 	Agent string `json:"agent"`
@@ -352,6 +359,15 @@ func handleProxyTest(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, testChoice(r.Context(), strings.TrimSpace(*in.Choice), provider.SignInHosts(in.Agent, in.Site)...))
 		return
 	}
+	if in.Custom {
+		out, err := customTest(r.Context(), in)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, out)
+		return
+	}
 	cur := settings.Load().Proxies
 	var p settings.NamedProxy
 	if strings.TrimSpace(in.ID) != "" {
@@ -396,6 +412,32 @@ func handleProxyTest(rw http.ResponseWriter, r *http.Request) {
 		proxyTestsMu.Unlock()
 	}
 	writeJSON(rw, out)
+}
+
+// customTest is the provider editor's Test of its Custom proxy before
+// it is saved (7up6666 on X): the address with the login typed beside
+// it, refused as the provider's Save refuses it (settings.CheckProxy: an
+// http, https or socks5 address, never an SSH server, which is a saved
+// proxy's), then the trace page through it alone, as its requests go.
+// Nothing of it is kept.
+func customTest(ctx context.Context, in proxyIn) (proxyTestJSON, error) {
+	u := strings.TrimSpace(in.URL)
+	if u == "" {
+		return proxyTestJSON{}, errors.New("proxy must look like http://127.0.0.1:7890 or socks5://127.0.0.1:1080")
+	}
+	// the address alone first: an SSH server's would log in to it
+	if err := settings.CheckProxy(u); err != nil {
+		return proxyTestJSON{}, err
+	}
+	p := settings.NamedProxy{Name: "test", URL: u, User: in.User}
+	if in.Pass != nil {
+		p.Pass = *in.Pass
+	}
+	addr, err := p.Address()
+	if err != nil {
+		return proxyTestJSON{}, err
+	}
+	return testProxy(ctx, addr), nil
 }
 
 // testChoice is the check of a proxy choice as netproxy.With takes it,

@@ -22,6 +22,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -36,7 +37,7 @@ const presets = [
 ];
 const providers = [{ id: "openrouter", name: "OpenRouter", icon: "openai", preset: "openrouter", models: [], agents: [], key: { set: true, masked: "sk-…ab12" } },
   { id: "office", name: "Office", icon: "magpie", preset: "remote-magpie", chat: "http://office/v1", responses: "http://office/v1", anthropic: "http://office", decide: "http://office/v1",
-    libraryMCP: true, deciders: ["judge/custom-a", "judge/custom-b"], models: [{ id: "lib/m1", name: "Chat", on: true }, { id: "judge/custom-a", name: "custom-a · judge", on: false }, { id: "judge/custom-b", name: "custom-b · judge", on: false }], agents: [], key: { set: true, masked: "sk-…ab12" } },
+    libraryMCP: true, deciders: ["judge/custom-a", "judge/custom-b"], models: [{ id: "lib/m1", name: "Chat", on: true }, { id: "judge/custom-a", name: "custom-a · judge", on: false }, { id: "judge/custom-b", name: "custom-b · judge", on: false }], chosen: [], agents: [], key: { set: true, masked: "sk-…ab12" } },
 ];
 
 function server(lang, saves) {
@@ -90,7 +91,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, []));
         await page.goto("http://magpie.test/?view=providers");
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         const sheet = page.locator("#addSheet");
         await sheet.locator(".tile .n", { hasText: /^OpenRouter$/ }).waitFor();
         const all = await sections(page);
@@ -169,7 +170,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await page.keyboard.press("Escape");
           await saved.waitFor({ state: "detached" });
         }
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         const sheet = page.locator("#addSheet");
         const tile = sheet.locator(".tile", { has: page.locator(".n", { hasText: /^Remote magpie$/ }) });
         assert.equal(await tile.getAttribute("title"), w.note);
@@ -196,10 +197,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.match(await endpoint.locator("xpath=following-sibling::div[contains(@class,'hint')]").textContent(), w.hint);
         await page.waitForFunction(() => document.activeElement?.classList.contains("endpoint"));
         const key = ed.locator("input[type=password]").first();
-        // Compare both fields in one frame while the editor opens.
-        const [ey, ky] = await ed.evaluate((editor) => [
-          editor.querySelector("input.endpoint"), editor.querySelector('input[type="password"]'),
-        ].map((input) => input.getBoundingClientRect().top));
+        // Compare the fields in one frame: they move while the editor opens.
+        const [ey, ky, ny] = await ed.evaluate((editor) => [
+          "input.endpoint", 'input[type="password"]', "input.provider-name",
+        ].map((q) => editor.querySelector(q).getBoundingClientRect().top));
         assert(ey < ky, "the endpoint above the key");
         // a Name and an ID under the key, blank; the Library's switches
         // ticked, sent only when changed: magpie turns them on for a key
@@ -208,7 +209,6 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await ed.locator("label", { hasText: new RegExp("^" + w.name + "$") }).count(), 1);
         assert.equal(await name.getAttribute("placeholder"), "Remote magpie");
         assert.equal(await id.getAttribute("placeholder"), "remote-magpie");
-        const ny = await name.evaluate((n) => n.getBoundingClientRect().top);
         assert(ky < ny, "the name under the key");
         const mcp = ed.locator(".library-mcp", { hasText: w.mcp }).locator("input");
         assert.equal(await mcp.isChecked(), true, "ticked when added");
@@ -240,7 +240,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // named, its id following; then an id of its own; MCP unticked, and
         // skills unticked and ticked again: each sent as the user left it
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         await tile.click();
         await ed.locator(".ehead b", { hasText: "Remote magpie" }).waitFor();
         await ed.locator("input.endpoint").fill("192.168.1.21:3425");
@@ -253,7 +253,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await ed.locator(".bar button.primary", { hasText: w.add }).click();
         await page.waitForFunction(() => !document.querySelector(".editor.new"));
         assert.deepEqual([saves[1].name, saves[1].id, saves[1].libraryMCP, saves[1].libraryShared], ["Home Lab", "home-lab", false, true]);
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         await tile.click();
         await ed.locator(".ehead b", { hasText: "Remote magpie" }).waitFor();
         await ed.locator("input.endpoint").fill("192.168.1.22:3425");
@@ -265,7 +265,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual([saves[2].name, saves[2].id, saves[2].libraryMCP], ["Home Lab", "lab-2", undefined]);
 
         // another preset's editor has no endpoint field
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         await sheet.locator(".tile .n", { hasText: /^OpenAI$/ }).click();
         await ed.locator(".ehead b", { hasText: "OpenAI" }).waitFor();
         assert.equal(await ed.locator("input.endpoint").count(), 0);
@@ -273,6 +273,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await ed.locator(".library-shared").count(), 0, "no skills switch on another preset");
         await page.keyboard.press("Escape");
         await ed.waitFor({ state: "detached" });
+        // back in the catalog it was opened from, which stands in for the list
+        await page.locator("#pvBack").click();
 
         // a saved one's switch turned off: sent so
         await page.locator('#providers .row[data-id="office"]').click();

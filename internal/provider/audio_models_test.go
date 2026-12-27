@@ -98,10 +98,51 @@ func TestAudioModelsKeepManualAliasesAndPresetKinds(t *testing.T) {
 	if len(ms) != 2 || ms[0].ID != "voice" || ms[0].Serves != catalog.ServesSpeech || ms[1].ID != "dictation" || ms[1].Serves != catalog.ServesTranscription {
 		t.Fatalf("manual audio ids reclassified by their aliases or old list: %+v", ms)
 	}
-	ms = (Provider{ID: "plan", Preset: "qwen-token-plan", Key: "fixture"}).AudioModels()
+	ms = (&Provider{ID: "plan", Preset: "qwen-token-plan", Key: "fixture"}).AudioModels()
 	for _, want := range []struct{ id, kind string }{{"qwen-audio-3.0-tts-plus", catalog.ServesSpeech}, {"qwen-audio-3.0-asr-flash", catalog.ServesTranscription}} {
 		if !slices.ContainsFunc(ms, func(m catalog.Model) bool { return m.ID == want.id && m.Serves == want.kind }) {
 			t.Errorf("preset audio model not kept by its declared kind: %+v in %+v", want, ms)
 		}
+	}
+}
+
+func TestAudioModelsIncludeCodexDictation(t *testing.T) {
+	azureHome(t)
+	p := Provider{
+		ID:        "codex",
+		Responses: CodexBase,
+		Account:   &Account{Agent: "codex", User: "me@example.com"},
+		AccountModels: map[string][]string{
+			"me@example.com": {"gpt-6.3-astra"},
+		},
+	}
+	ms := p.AudioModels()
+	if len(ms) != 1 || ms[0].ID != CodexTranscriber || ms[0].Name != "Dictation" || ms[0].Serves != catalog.ServesTranscription {
+		t.Fatalf("AudioModels() = %+v, want codex-transcribe (Dictation)", ms)
+	}
+	// per-account chat model restriction never bars Codex dictation
+	if !p.AccountServes("me@example.com", CodexTranscriber) {
+		t.Fatal("AccountServes barred codex-transcribe on a Codex account restricted to chat models")
+	}
+	// a fetched chat-only /codex/models cache never makes Account.Lists drop codex-transcribe
+	if err := catalog.SaveLive(accountModels("codex", "me@example.com"), CodexBase, []catalog.Model{{ID: "gpt-6.3-astra"}}); err != nil {
+		t.Fatal(err)
+	}
+	if !p.Account.Lists(CodexTranscriber) {
+		t.Fatal("Account.Lists(codex-transcribe) = false after chat-only model list cache")
+	}
+	// local alias and display name are respected
+	if err := settings.Save(settings.Settings{
+		ModelIDs:   map[string]string{"codex/my-stt": CodexTranscriber},
+		ModelNames: map[string]string{"codex/my-stt": "My Dictation"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ms = p.AudioModels()
+	if len(ms) != 1 || ms[0].ID != "my-stt" || ms[0].Name != "My Dictation" || ms[0].Serves != catalog.ServesTranscription {
+		t.Fatalf("aliased AudioModels() = %+v, want my-stt (My Dictation)", ms)
+	}
+	if !p.AccountServes("me@example.com", "my-stt") {
+		t.Fatal("AccountServes barred aliased codex-transcribe")
 	}
 }

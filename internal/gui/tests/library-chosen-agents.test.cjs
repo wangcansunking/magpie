@@ -77,7 +77,7 @@ const rowChips = (name) => `${view} .lib-server:has(.lib-health[data-server="${n
 
 async function open(browser, lang, width, tab, st, posts, errors) {
   const ctx = await browser.newContext({ viewport: { width, height: 760 } });
-  await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); } catch {} }, tab);
+  await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); localStorage.setItem("magpie.skillPart", "library"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} }, tab);
   await ctx.addInitScript(() => {
     // a row whose chips' gap changes can wrap the words beside them and so
     // change its own height; if it is still watched when its delivery
@@ -200,9 +200,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const { ctx, page } = await open(browser, lang, width, "instructions", st, posts, errors);
           const chips = `${view} .lib-set:has(.name:text-is("Team")) > .lib-agents`;
           await page.locator(chips).waitFor();
-          assert.deepEqual(await chipsOf(page, chips), ["claude", "codex", "+4"]);
+          assert.deepEqual(await chipsOf(page, chips), ["all", "claude", "codex", "+4"]);
           await page.locator(`${chips} > .lib-ag.more`).click();
-          assert.deepEqual(await chipsOf(page, chips), IDS);
+          assert.deepEqual(await chipsOf(page, chips), ["all", ...IDS]);
           assert.equal(await page.locator(`${view} .lib-set.open, ${view} .lib-setagents`).count(), 0, "the set didn't open");
           // one of them given it: written, and the row stays open after the redraw
           await page.locator(`${chips} > .lib-ag[data-agent="gemini"]`).click();
@@ -210,7 +210,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert.deepEqual(posts[0], { setAgents: { team: ["claude", "gemini"] } });
           await page.locator(`${chips} > .lib-ag[data-agent="gemini"].on`).waitFor();
           await page.waitForTimeout(300);
-          assert.deepEqual(await chipsOf(page, chips), IDS);
+          assert.deepEqual(await chipsOf(page, chips), ["all", ...IDS]);
           assert.deepEqual(await litOf(page, chips), ["claude", "gemini"]);
           assert.deepEqual(await page.evaluate(() => [document.documentElement.scrollWidth <= innerWidth, scrollX]), [true, 0]);
           await noHandResize(page);

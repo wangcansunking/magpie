@@ -62,14 +62,14 @@ func TestReplacementWaitsForOurReader(t *testing.T) {
 			writerDone := make(chan struct{})
 			go func() { defer close(writerDone); written <- Rename(next, p) }()
 			t.Cleanup(func() { letGo(); <-writerDone })
-			key := strings.ToLower(filepath.Clean(p))
+			key := gatePath(p)
 			limit := time.NewTimer(5 * time.Second)
 			defer limit.Stop()
 			for {
-				sharing.Lock()
-				r := sharing.paths[key]
+				gatesMu.Lock()
+				r := gates[key]
 				queued := r != nil && r.users == 2
-				sharing.Unlock()
+				gatesMu.Unlock()
 				if queued {
 					break
 				}
@@ -90,9 +90,9 @@ func TestReplacementWaitsForOurReader(t *testing.T) {
 			if b, err := os.ReadFile(p); err != nil || string(b) != "new" {
 				t.Fatalf("replacement not visible: %q, %v", b, err)
 			}
-			sharing.Lock()
-			left := len(sharing.paths)
-			sharing.Unlock()
+			gatesMu.Lock()
+			left := len(gates)
+			gatesMu.Unlock()
 			if left != 0 {
 				t.Fatalf("kept %d idle path locks", left)
 			}
@@ -106,19 +106,21 @@ func TestReaderCoordinationIsPerPath(t *testing.T) {
 	t.Cleanup(func() { windows = was })
 	dir := t.TempDir()
 	one := filepath.Join(dir, "one")
-	leave := shareRead(one)
+	g, leave := at(one)
 	defer leave()
+	g.RLock()
+	defer g.RUnlock()
 	// Reading one file must not stop another file's writer.
-	other, done := readersFor(filepath.Join(dir, "two"))
+	other, done := at(filepath.Join(dir, "two"))
 	defer done()
 	if !other.TryLock() {
 		t.Fatal("a reader blocked another file's replacement")
 	}
 	other.Unlock()
 	t.Chdir(dir)
-	// Join would clean the dots before readersFor sees them.
+	// Join would clean the dots before at sees them.
 	for _, name := range []string{dir + string(filepath.Separator) + "nested" + string(filepath.Separator) + ".." + string(filepath.Separator) + "one", "one", strings.ToUpper(one)} {
-		alias, done := readersFor(name)
+		alias, done := at(name)
 		if alias.TryLock() {
 			alias.Unlock()
 			done()

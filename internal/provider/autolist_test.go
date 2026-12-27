@@ -185,7 +185,7 @@ func TestAutoIncludeRefusesWhatIsNoRule(t *testing.T) {
 	if got, err := CleanAutoInclude([]string{"", "*", "re:a|b"}); err != nil || !slices.Equal(got, []string{"*", "re:a|b"}) {
 		t.Errorf("CleanAutoInclude: %v %v", got, err)
 	}
-	if (Provider{ID: "codex", Account: &Account{}}).ownList() {
+	if (&Provider{ID: "codex", Account: &Account{}}).ownList() {
 		t.Error("an account's provider is its own list's to keep")
 	}
 }
@@ -227,9 +227,7 @@ func TestKeepListsFreshFetchesWhatIsDue(t *testing.T) {
 		t.Fatal("a list fetched every 5 minutes was taken")
 	}
 	t.Cleanup(func() {
-		listsTried.Lock()
-		clear(listsTried.m)
-		listsTried.Unlock()
+		forgetListsTried()
 	})
 	now := time.Now()
 	// never fetched: due at once; the provider with no schedule isn't
@@ -311,7 +309,9 @@ func TestSaveKeepsTheListsScheduleAndRules(t *testing.T) {
 	if err := SetRefreshEvery("relay", "off"); err != nil {
 		t.Fatal(err)
 	}
-	if p, _ := Find("relay"); p.RefreshEvery != "" || p.RefreshInterval() != 0 {
+	// kept as said: with none set, a list fetched is fetched on
+	// KeptListEvery
+	if p, _ := Find("relay"); p.RefreshEvery != "off" || p.RefreshInterval() != 0 {
 		t.Fatalf("off left %q", p.RefreshEvery)
 	}
 }
@@ -333,9 +333,7 @@ func TestRemoteMagpieListFollowsTheOtherMagpie(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		listsTried.Lock()
-		clear(listsTried.m)
-		listsTried.Unlock()
+		forgetListsTried()
 	})
 	now := time.Now()
 	if got := refreshDueLists(context.Background(), now); !slices.Equal(got, []string{"office"}) {

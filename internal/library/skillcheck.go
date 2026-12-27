@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/ghtoken"
+	"github.com/yetone/magpie/internal/skillscan"
 	"github.com/yetone/magpie/internal/source"
 )
 
@@ -46,6 +47,9 @@ type SkillCheck struct {
 	// Limited is set when it couldn't be told because GitHub's rate limit
 	// was used up, for the page to say so in its own words
 	Limited *Limited `json:"limited,omitempty"`
+	// Held is the update fetched already and not made, for the warnings
+	// it would bring (skill_update_check.go)
+	Held *HeldUpdate `json:"held,omitempty"`
 }
 
 // Limited is GitHub's rate limit used up: until when (RFC 3339, "" when
@@ -76,6 +80,9 @@ func lastCheck(name string) *SkillCheck {
 	c, ok := checks.m[name]
 	if !ok {
 		return nil
+	}
+	if c.Held != nil && !skillscan.On() {
+		c.Held = nil // the check was turned off since: an update is made as any other
 	}
 	return &c
 }
@@ -219,26 +226,79 @@ func apiGet(u string, max int64) ([]byte, int, bool, error) {
 // as copyDir copies them.
 func hashDir(dir string) string { return hashFiles(dir, false) }
 
-// hashFiles is hashDir, leaving aside the .DS_Store files Finder leaves in
-// a folder it shows when noFinder is set. A folder unchanged since it was
-// last hashed isn't read again (treememo.go).
+// hashFiles is hashDir, leaving aside what isn't part of the skill
+// (SkipInSkill): the file managers' own files among them, whichever way
+// it is read. A folder unchanged since it was last hashed isn't read
+// again (treememo.go).
 func hashFiles(dir string, noFinder bool) string {
-	if noFinder {
-		return rememberedHash(dir, leaveFinder)
-	}
-	return rememberedHash(dir, leaveNothing)
+	return rememberedHash(dir, leaveSkill(noFinder))
 }
 
-// leave is what a hash of a skill's folder leaves aside, beyond its .git
-// and magpie's mark.
+// legacyHashFiles is what hashFiles answered before SkipInSkill covered the
+// file managers' names: the formula an earlier magpie recorded a skill's
+// Hash with. noFinder left .DS_Store out, as the second argument used to.
+// It is read only when a recorded Hash no longer matches, so a skill
+// installed before the change isn't said to have been edited here.
+func legacyHashFiles(dir string, noFinder bool) string {
+	h := sha256.New()
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, p)
+		rel = filepath.ToSlash(rel)
+		switch {
+		case d.IsDir():
+			if p != dir && d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+		case d.Type()&fs.ModeSymlink != 0:
+			t, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(h, "link %s %s\n", rel, filepath.ToSlash(t))
+		case d.Type().IsRegular() && rel != marker && !(noFinder && d.Name() == ".DS_Store"):
+			f, err := os.Open(p)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			fi, _ := f.Stat()
+			fmt.Fprintf(h, "file %s %d\n", rel, fi.Size())
+			if _, err := io.Copy(h, f); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// leave is what a hash of a skill's folder leaves aside, beyond what
+// SkipInSkill leaves out.
 type leave uint8
 
 const (
 	leaveNothing   leave = iota
-	leaveFinder          // .DS_Store
+	leaveFinder          // kept for the values below; SkipInSkill leaves these out already
 	leaveBuilt           // that, and what installing dependencies builds (fromInstall)
 	leaveInstalled       // that, and the lock files an install writes again
 )
+
+// leaveSkill is the leave level a hash of a skill's folder reads with:
+// leaveNothing either way, since SkipInSkill leaves out what Finder and
+// the file managers write. noFinder only keeps the memo's key and the
+// hashFiles signature as they were, so callers read as they did.
+func leaveSkill(noFinder bool) leave {
+	if noFinder {
+		return leaveFinder
+	}
+	return leaveNothing
+}
 
 // hashWalk walks dir as hashFiles reads it, stamping each file and link
 // it would hash (treememo.go); with read, it also hashes their bytes. ok
@@ -252,6 +312,12 @@ func hashWalk(dir string, lv leave, read bool) (hash, stamp string, settled, ok 
 		}
 		rel, _ := filepath.Rel(dir, p)
 		rel = filepath.ToSlash(rel)
+		if p != dir && skipSkillEntry(d.Name(), d.IsDir()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if p != dir && lv >= leaveBuilt && fromInstall(d.Name(), d.IsDir() || d.Type()&fs.ModeSymlink != 0, lv == leaveInstalled) {
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -260,9 +326,6 @@ func hashWalk(dir string, lv leave, read bool) (hash, stamp string, settled, ok 
 		}
 		switch {
 		case d.IsDir():
-			if d.Name() == ".git" && p != dir {
-				return filepath.SkipDir
-			}
 		case d.Type()&fs.ModeSymlink != 0:
 			fi, err := d.Info()
 			if err != nil {
@@ -273,7 +336,7 @@ func hashWalk(dir string, lv leave, read bool) (hash, stamp string, settled, ok 
 				t, _ := os.Readlink(p)
 				fmt.Fprintf(h, "link %s %s\n", rel, filepath.ToSlash(t))
 			}
-		case d.Type().IsRegular() && rel != marker && !(lv >= leaveFinder && d.Name() == ".DS_Store"):
+		case d.Type().IsRegular() && rel != marker:
 			fi, err := d.Info()
 			if err != nil {
 				return err
@@ -347,10 +410,13 @@ func CheckSkills() ([]SkillCheck, error) {
 	if err != nil {
 		return nil, err
 	}
+	// those fetched as anyone apart: what the user's sign-ins are told of a
+	// repository isn't asked for them
 	byRepo := map[string][]*Skill{}
 	for _, s := range l.Skills {
 		if s.Source.remote() {
-			byRepo[s.Source.Kind+"\x00"+s.Source.Repo] = append(byRepo[s.Source.Kind+"\x00"+s.Source.Repo], s)
+			k := fmt.Sprintf("%s\x00%s\x00%t", s.Source.Kind, s.Source.Repo, s.Source.Anonymous)
+			byRepo[k] = append(byRepo[k], s)
 		}
 	}
 	f := &fetcher{}
@@ -462,8 +528,9 @@ func CheckSkills() ([]SkillCheck, error) {
 	}
 	markGone(gone, there)
 	checks.Lock()
-	for _, c := range out {
-		checks.m[c.Name] = c
+	for i, c := range out {
+		out[i].Held = stillHeld(checks.m[c.Name], c)
+		checks.m[c.Name] = out[i]
 	}
 	checks.Unlock()
 	checkedAt.Store(time.Now().UnixNano())
@@ -479,6 +546,10 @@ func CheckSkills() ([]SkillCheck, error) {
 func checkSkill(s *Skill, f *fetcher, asked map[string]*commit, limited *atomic.Pointer[errLimited]) (SkillCheck, string, string) {
 	src := *s.Source
 	c := SkillCheck{Name: s.Name, Status: "unknown"}
+	if err := f.public(src); err != nil {
+		c.Error = err.Error()
+		return c, "", ""
+	}
 	key := src.Ref + "\x00" + src.Path
 	last := asked[key]
 	if last == nil {

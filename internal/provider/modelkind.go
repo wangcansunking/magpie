@@ -47,7 +47,7 @@ func isKind(k string) bool {
 // provider set up with a base URL, which magpie asks at the OpenAI-shaped
 // images and videos APIs under it. A subscription's account, another magpie
 // (whose own list says) and a decision API's can't.
-func (p Provider) MarksKinds() bool {
+func (p *Provider) MarksKinds() bool {
 	return p.Account == nil && !p.IsRemoteMagpie() && !p.DecideOnly() &&
 		(p.Base(Chat) != "" || p.Base(Responses) != "")
 }
@@ -55,15 +55,39 @@ func (p Provider) MarksKinds() bool {
 // ModelKind is what the user said p's model makes: KindImage, KindVideo,
 // KindSpeech, KindTranscription, or "" when they said nothing, or p can't
 // be told (MarksKinds).
-func (p Provider) ModelKind(model string) string {
+func (p *Provider) ModelKind(model string) string {
 	if !p.MarksKinds() {
 		return ""
 	}
-	return modelKindIn(heldSettings(), p.ID, model)
+	if s := heldSettingsRef(); s != nil {
+		return modelKindIn(s.ModelKinds, p.ID, model)
+	}
+	return modelKindIn(heldSettings().ModelKinds, p.ID, model)
 }
 
-func modelKindIn(s settings.Settings, pid, model string) string {
-	if k := s.ModelKinds[pid+"/"+model]; isKind(k) {
+// modelKinds is ModelKind with whether p marks kinds and the settings'
+// marks read once, for a look at each model of a list: each ModelKind
+// asked for p's URLs and copied the whole settings.
+func (p *Provider) modelKinds() func(model string) string {
+	if !p.MarksKinds() {
+		return noKind
+	}
+	kinds := heldSettings().ModelKinds
+	if len(kinds) == 0 {
+		return noKind
+	}
+	// the id alone: a closure over p puts the whole Provider on the heap
+	pid := p.ID
+	return func(model string) string {
+		if k := kinds[pid+"/"+model]; isKind(k) {
+			return k
+		}
+		return ""
+	}
+}
+
+func modelKindIn(kinds map[string]string, pid, model string) string {
+	if k := kinds[pid+"/"+model]; isKind(k) {
 		return k
 	}
 	return ""
@@ -74,14 +98,22 @@ func modelKindIn(s settings.Settings, pid, model string) string {
 // KindTranscription as they said, "" for one they said draws or films,
 // else what its plugin says it gives (PluginServing, #8663), else
 // catalog.ServesOf(model).
-func (p Provider) ServesOf(model string) string {
-	switch k := p.ModelKind(model); k {
+func (p *Provider) ServesOf(model string) string {
+	return p.servesOfKind(p.ModelKind(model), model)
+}
+
+func noKind(string) string { return "" }
+
+// servesOfKind is ServesOf with the user's word on the model, k, read
+// already.
+func (p *Provider) servesOfKind(k, model string) string {
+	switch k {
 	case KindSpeech, KindTranscription:
 		return k
 	case KindImage, KindVideo:
 		return ""
 	}
-	if kind, found := PluginServing(p, model); found {
+	if kind, found := PluginServing(*p, model); found {
 		return kind
 	}
 	return catalog.ServesOf(model)
@@ -90,7 +122,7 @@ func (p Provider) ServesOf(model string) string {
 // KindModels are the ids of p's models the user said make kind, those it
 // still serves, sorted (a provider's id has no "/", so a model's may:
 // OpenRouter's).
-func (p Provider) KindModels(kind string) []string {
+func (p *Provider) KindModels(kind string) []string {
 	if !p.MarksKinds() {
 		return nil
 	}
@@ -111,7 +143,7 @@ func (p Provider) KindModels(kind string) []string {
 // hasKindable is whether p has model: one it serves to chat with, or one
 // its fetched list has that it leaves out of those, as making images or
 // videos.
-func (p Provider) hasKindable(model string) bool {
+func (p *Provider) hasKindable(model string) bool {
 	if p.serves(model) {
 		return true
 	}
@@ -166,7 +198,7 @@ func setModelKind(ref, kind string) (bool, error) {
 // DrawerHidden is whether the user unticked p's image model in its editor
 // (HiddenDrawers): it is left out of the lists an image model is picked
 // from and of Automatic's choice, and still draws when named.
-func (p Provider) DrawerHidden(model string) bool {
+func (p *Provider) DrawerHidden(model string) bool {
 	return slices.Contains(p.HiddenDrawers, model)
 }
 
@@ -174,6 +206,14 @@ func (p Provider) DrawerHidden(model string) bool {
 // editor (HiddenVideomakers): it is left out of the lists a video model is
 // picked from and of Automatic's choice, and still makes videos when
 // named.
-func (p Provider) VideomakerHidden(model string) bool {
+func (p *Provider) VideomakerHidden(model string) bool {
 	return slices.Contains(p.HiddenVideomakers, model)
+}
+
+// APIModelHidden is whether the user unticked p's embedding, rerank or
+// audio model in its editor (HiddenAPIModels): it is left out of the
+// lists such a model is picked from and of Speech's Automatic, and is
+// still served when named.
+func (p *Provider) APIModelHidden(model string) bool {
+	return slices.Contains(p.HiddenAPIModels, model)
 }

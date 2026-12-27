@@ -85,7 +85,7 @@ func TestWeightedKeys(t *testing.T) {
 		if i%8 == 0 { // every round, one request stays with b
 			for _, x := range cs {
 				if x.rest == b {
-					weightedKept(k, x)
+					weightedKept(&k, &x)
 					k = x
 				}
 			}
@@ -125,7 +125,7 @@ func TestSetKeyWeight(t *testing.T) {
 	}
 	ks := p.KeyList()
 	if ks[0].Weight != 3 || ks[1].Weight != 5 {
-		t.Fatalf("weights %d %d", ks[0].Weight, ks[1].Weight)
+		t.Fatalf("weights %v %v", ks[0].Weight, ks[1].Weight)
 	}
 	// the weight goes with its key when another goes first
 	if err := provider.UseKey("wk", provider.KeyID("kb")); err != nil {

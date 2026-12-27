@@ -9,6 +9,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const ws = (r) => `https://{WorkspaceId}.${r}.maas.aliyuncs.com/compatible-mode/v1`;
@@ -50,7 +51,7 @@ function server(lang, posted) {
 
 const L = {
   en: { ws: "Workspace ID", ep: "System One endpoint", sg: "Workspace · Singapore", tp: "Token Plan · Beijing", add: "Add", needed: "Give the workspace ID your API key belongs to, or pick the Token Plan", custom: "Custom provider", detect: "Detect APIs", use: "Use these" },
-  zh: { ws: "业务空间 ID", ep: "System One 端点", sg: "业务空间 · 新加坡", tp: "Token Plan · 北京", add: "添加", needed: "请填写 API Key 所属的业务空间 ID，或选择 Token Plan", custom: "自定义供应商", detect: "检测协议", use: null },
+  zh: { ws: "业务空间 ID", ep: "System One 端点", sg: "业务空间 · 新加坡", tp: "Token Plan · 北京", add: "添加", needed: "请填写 API 密钥所属的业务空间 ID，或选择 Token Plan", custom: "自定义供应商", detect: "检测协议", use: null },
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -73,7 +74,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const sheet = page.locator("#addSheet");
         const ed = page.locator(".editor.new");
         const open = async (name) => {
-          await page.locator("#addProvider").click();
+          await openAdd(page);
           await sheet.locator(".tile .n", { hasText: new RegExp("^" + name + "$") }).click();
           await ed.locator(".ehead b", { hasText: name }).waitFor();
         };
@@ -119,7 +120,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // a custom System One: probed at its address, saved as decide
         await page.goto("http://magpie.test/?view=providers");
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         await sheet.locator(".row-head .custom").click();
         await ed.waitFor();
         await ed.locator("input").first().fill("My Decider");

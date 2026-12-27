@@ -3,16 +3,17 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/termsafe"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 const quotaUsage = `usage: magpie quota [<provider>…] [--json]
@@ -113,6 +114,11 @@ const quotaUsage = `usage: magpie quota [<provider>…] [--json]
 
 // quotaCmd: magpie quota [<provider>…] [--json]
 func quotaCmd(args []string) error {
+	// what a reading here finds (a refresh, a reset spent) is told to the
+	// magpie serving the gateway, where the account's rests are, before
+	// the command ends (gateway.ToldPath)
+	gateway.TellOwner()
+	defer gateway.ToldOwner(10 * time.Second)
 	if len(args) > 1 && args[1] == "reset" {
 		return quotaResetCmd(args[2:])
 	}
@@ -151,8 +157,9 @@ func quotaCmd(args []string) error {
 		}
 	}
 	// magpie quota is the user asking: read even when allowances are read
-	// only when asked (#1518)
-	ctx, cancel := context.WithTimeout(provider.Asked(context.Background()), 15*time.Second)
+	// only when asked (#1518), and all at once: nothing shows until the last
+	// has answered
+	ctx, cancel := context.WithTimeout(provider.Together(provider.Asked(context.Background())), 15*time.Second)
 	defer cancel()
 	qs := []provider.Quota{}
 	provider.AskClaudeUsage()
@@ -181,15 +188,26 @@ func quotaCmd(args []string) error {
 	return nil
 }
 
-// printQuotas is magpie quota's table: a line for each card.
+// printQuotas is magpie quota's table: a line for each card, the keys found
+// to read one account's balance on one, "+2 keys" beside the first's name.
 func printQuotas(qs []provider.Quota) {
+	qs, more := provider.FoldSharedReport(qs)
+	titles := make([]string, len(qs))
 	width := 0
-	for _, q := range qs {
-		width = max(width, len([]rune(quotaTitle(q))))
+	for i, q := range qs {
+		titles[i] = quotaTitle(q)
+		if n := more[i]; n > 0 {
+			keys := "keys"
+			if n == 1 {
+				keys = "key"
+			}
+			titles[i] += fmt.Sprintf(" +%d %s", n, keys)
+		}
+		width = max(width, len([]rune(titles[i])))
 	}
 	now := time.Now() // one instant for every window's reset time
-	for _, q := range qs {
-		line := fmt.Sprintf("%-*s  %s", width, quotaTitle(q), muted.Render(fmt.Sprintf("%-12s", q.Kind)))
+	for i, q := range qs {
+		line := fmt.Sprintf("%-*s  %s", width, titles[i], muted.Render(fmt.Sprintf("%-12s", q.Kind)))
 		for _, w := range q.Windows {
 			line += "  " + quotaCell(w, now)
 		}
@@ -455,7 +473,12 @@ func quotaAutoResetCmd(args []string) error {
 		return fmt.Errorf("say on or off: magpie quota auto-reset <account> %s on", when)
 	}
 	if !set && user == "" {
-		on := settings.Load().CodexAutoReset
+		// the accounts there are: one removed isn't listed, its switch
+		// still saved or not (visamzh on X)
+		there := provider.Logins("codex")
+		on := slices.DeleteFunc(slices.Clone(settings.Load().CodexAutoReset), func(u string) bool {
+			return !slices.ContainsFunc(there, func(l provider.Login) bool { return strings.EqualFold(l.User, u) })
+		})
 		if len(on) == 0 {
 			fmt.Println(muted.Render("no ChatGPT account uses a reset by itself ·"), "magpie quota auto-reset <account> on")
 			return nil
@@ -881,6 +904,18 @@ func quotaTitle(q provider.Quota) string {
 	if s := provider.PlanTerm(q.Until, q.Renew); s != "" {
 		t += " · " + s
 	}
+	// a Claude account's sign-in that ends within a week, or has ended
+	// (DIYgod on X), as its row in the app says it
+	if q.SignInEnds != nil && q.Error == "" {
+		switch n := provider.SignInEndDays(*q.SignInEnds, time.Now()); n {
+		case 0:
+			t += " · sign-in ran out"
+		case 1:
+			t += " · sign-in ends in 1 day"
+		default:
+			t += " · sign-in ends in " + strconv.Itoa(n) + " days"
+		}
+	}
 	switch {
 	case q.Alias != "" && q.User != "":
 		t += " · " + q.Alias + " (" + q.User + ")"
@@ -942,7 +977,7 @@ func untold(p provider.Provider) provider.Quota {
 
 // quotaHistoryCmd: magpie quota history [<provider|account>…] [--days <n>] [--json]
 func quotaHistoryCmd(args []string) error {
-	asJSON, days := false, ""
+	asJSON, days, daysSeen := false, "", false
 	var only []string
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
@@ -950,9 +985,9 @@ func quotaHistoryCmd(args []string) error {
 			asJSON = true
 		case a == "--days" && i+1 < len(args):
 			i++
-			days = args[i]
+			days, daysSeen = args[i], true
 		case strings.HasPrefix(a, "--days="):
-			days = strings.TrimPrefix(a, "--days=")
+			days, daysSeen = strings.TrimPrefix(a, "--days="), true
 		case a == "help" || a == "-h" || a == "--help":
 			fmt.Println(quotaUsage)
 			return nil
@@ -962,7 +997,8 @@ func quotaHistoryCmd(args []string) error {
 			only = append(only, strings.ToLower(a))
 		}
 	}
-	if days != "" {
+	// an empty --days= is a mistake, not the default window (#10030)
+	if daysSeen {
 		if n, err := strconv.ParseFloat(days, 64); err != nil || n <= 0 {
 			return fmt.Errorf("--days takes a number of days, such as 1 or 7, not %q", days)
 		}

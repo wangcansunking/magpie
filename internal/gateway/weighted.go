@@ -25,22 +25,26 @@ import (
 
 // keyWeight is a candidate's weight: its account's (provider.AccountWeights,
 // rubbzha on X) or its key's, 1 when none.
-func keyWeight(c candidate) int {
+func keyWeight(c *candidate) float64 {
 	if c.p.Account != nil {
 		return c.p.AccountWeight(c.p.Account.User)
 	}
-	return max(c.p.KeyWeight, 1)
+	return c.p.FirstKeyWeight()
 }
 
 // spentRest says whether c rests out of its quota or its credit, not for
 // a rate limit or a failure: routes.Seat.Spent, what Drain goes on from.
-func spentRest(c candidate) bool {
-	r, ok := restingOf(c)
+func spentRest(c *candidate) bool {
+	r, ok := c.resting()
 	return ok && (r.Why == failQuota || r.Why == failCredit)
 }
 
-// resting says whether c rests now, as restLast will find.
-func resting(c candidate) bool {
+// rests says whether c rests now, or its account is signed out, as
+// restLast will find: either way it takes no turn.
+func (c *candidate) rests() bool {
+	if signedOutNow(c) {
+		return true
+	}
 	if _, ok := restOf(c.restKey()); ok {
 		return true
 	}
@@ -56,7 +60,7 @@ func resting(c candidate) bool {
 // provider, or another member of a group routed by weight that both are
 // in: the round counts the requests each key, and each member, really
 // took.
-func weightedKept(picked, kept candidate) {
+func weightedKept(picked, kept *candidate) {
 	if routingOf(picked.p.Routing) == provider.Weighted && picked.p.ID == kept.p.ID && picked.rest != kept.rest {
 		routes.MoveRound(picked.p.ID, picked.rest, kept.rest)
 	}
@@ -67,6 +71,41 @@ func weightedKept(picked, kept candidate) {
 			}
 		}
 	}
+}
+
+// weightSlack is how many requests further over its share by weight a
+// key, account or member may run than the one its round picks now, for
+// a conversation kept on it by its cache, before the conversation's next
+// turn goes to that pick (weightedAhead, affine's "share"). A kept
+// conversation's requests are charged where they went (weightedKept),
+// and new conversations make the share up; with fewer conversations
+// going than accounts nothing makes it up, and one cached conversation
+// took every request of a pool weighted alike while the others sat idle
+// (gaubeebangeel on X). A move sends the conversation's prompt once
+// uncached to the new one, so it waits for the share to be this far out,
+// and for a new turn: within a turn's tool rounds, where most of an
+// agent's requests and cache reads are, it stays. One conversation moves
+// about once in weightSlack requests, whatever the number of accounts;
+// conversations that keep the share between them keep their caches.
+const weightSlack = 20
+
+// weightedAhead says whether kept, which answered a conversation, has
+// run more than weightSlack requests further over its share than picked,
+// the pick of the round of their provider routed by weight, or of a
+// group routed by weight both are members of.
+func weightedAhead(picked, kept *candidate) bool {
+	if routingOf(picked.p.Routing) == provider.Weighted && picked.p.ID == kept.p.ID && picked.rest != kept.rest &&
+		routes.Ahead(picked.p.ID, kept.rest)-routes.Ahead(picked.p.ID, picked.rest) > weightSlack {
+		return true
+	}
+	for _, s := range picked.seats {
+		for _, t := range kept.seats {
+			if s.round == t.round && s.member != t.member && routes.Ahead(s.round, t.member)-routes.Ahead(s.round, s.member) > weightSlack {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // wrrSeat is a candidate's place in the round of a group routed by
@@ -82,7 +121,7 @@ type wrrSeat struct{ round, member string }
 func weightedUnits(g provider.Group, members []string, heads []candidate, dry bool) []int {
 	weights, rests := make([]int, len(members)), make([]bool, len(members))
 	for i, m := range members {
-		weights[i], rests[i] = g.MemberWeight(m), resting(heads[i])
+		weights[i], rests[i] = provider.WeightTenths(g.MemberWeight(m)), heads[i].rests()
 	}
 	pool := provider.GroupPrefix + g.ID
 	if dry {

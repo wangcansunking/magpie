@@ -12,6 +12,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -58,10 +59,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, mode, asked));
         await page.goto(`http://magpie.test/?view=providers&mode=${mode}`);
-        await page.locator("#addProvider").click();
+        await openAdd(page);
         const sheet = page.locator("#addSheet");
         const box = sheet.locator(".signing");
-        await sheet.locator('.tile[data-pick="ZCode"]').click();
+        await sheet.locator('.tile[data-pick="ZCode"] .n').click();
+        // its ban warning first (a Start Plan was suspended, 12-19)
+        await box.locator("button", { hasText: lang === "zh" ? "仍然登录" : "Sign in anyway" }).click();
         await box.locator('button[data-site="bigmodel"]').waitFor();
         // in a short window the step is under the tiles: the reader scrolls to it
         // (with the wheel: magpie puts back a scroll the reader didn't make)

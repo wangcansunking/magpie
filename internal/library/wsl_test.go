@@ -293,6 +293,10 @@ func TestWSLMagpieImage(t *testing.T) {
 	if err != nil || len(res.Problems) == 0 || !strings.Contains(res.Problems[0].Error, "interop") {
 		t.Errorf("interop off: %+v", res.Problems)
 	}
+	// the distro's to mend, not the server's nature: a failure still
+	if f := Failed(res.Problems); len(f) == 0 || !strings.Contains(f[0].Error, "interop") {
+		t.Errorf("interop off not counted as failed: %+v", res.Problems)
+	}
 }
 
 // magpie's other built-in MCP servers (search, artifacts, browser, vision,
@@ -327,6 +331,7 @@ func TestWSLMagpieBuiltinServers(t *testing.T) {
 		{"magpie-memory", "memory"},
 		{"magpie-sessions", "sessions"},
 		{"magpie-settings", "settings"},
+		{"magpie-mailbox", "mailbox"},
 		{"magpie-api", "api"},
 	} {
 		srv := Server{

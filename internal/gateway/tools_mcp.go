@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"slices"
 	"strconv"
@@ -47,7 +48,46 @@ var (
 // errToolsOff is what a call is answered while plugins/tools is off.
 const errToolsOff = "magpie's Plugin tools built-in is off, so no plugin's tool runs; turn it on in magpie's Plugins › Built-in"
 
+// toolsGiven is whether r is given the plugins' tools at their own
+// address, as the MCP router gives them (HubVisitor.Gives): a plugin's
+// tool runs as a program of the user's on this computer, so a caller from
+// elsewhere whose key is held to some models, accounts or a spend limit
+// is given none.
+func toolsGiven(r *http.Request) bool {
+	return hubVisitor(r).Gives(HubServer{Program: true})
+}
+
+// toolsServes is whether the plugin tools' own routes may answer r, which
+// is refused, and told why, when not (toolsGiven). The plugin host isn't
+// asked for one refused.
+func toolsServes(w http.ResponseWriter, r *http.Request) bool {
+	if toolsGiven(r) {
+		return true
+	}
+	log.Printf("refused %s %s: gateway key %q, from another computer, is held to models, accounts or a limit", r.Method, r.URL.Path, access.Caller(r.Context()).KeyName)
+	http.Error(w, "the tools of magpie's plugins aren't given to this caller. "+hubHeldSay("program", 2), http.StatusForbidden)
+	return false
+}
+
+// withToolSkills is r with the plugin tools it runs told the Library's
+// skills only when r's caller is given them itself (hubGivesSkills): a
+// plugin that asks for them (plugin.SkillsRead) runs for a caller from
+// elsewhere too, and what it answers goes back there.
+func withToolSkills(r *http.Request) *http.Request {
+	if hubGivesSkills(r) {
+		return r
+	}
+	why := skillsHeldWhy(access.Caller(r.Context()))
+	if hubFromPage(r) || why == "" {
+		why = "This caller is given none of the skills in magpie's Library."
+	}
+	return r.WithContext(plugin.WithoutSkills(r.Context(), why))
+}
+
 func (s *Server) toolsMCP(w http.ResponseWriter, r *http.Request) {
+	if !toolsServes(w, r) {
+		return
+	}
 	serveMCP(w, r, "magpie's plugin tools", "magpie-tools", toolsMCPBody, s.toolsMCPCall)
 }
 
@@ -161,6 +201,9 @@ const ToolsMCPOne = ToolsMCPPath + "/"
 func ToolPrefix(spec string) string { return toolPrefix(spec) }
 
 func (s *Server) toolsMCPOne(w http.ResponseWriter, r *http.Request) {
+	if !toolsServes(w, r) {
+		return
+	}
 	name := r.PathValue("plugin")
 	serveMCP(w, r, "magpie's plugin tools", "magpie-tools", toolsMCPBody, func(r *http.Request, m mcpMessage) (any, map[string]any) {
 		return s.toolsMCPServe(r, m, name, func(ctx context.Context) ([]mcpTool, error) {
@@ -202,18 +245,19 @@ func PluginToolsOf(ctx context.Context, name string) ([]plugin.Tool, error) {
 }
 
 // RunPluginToolOf runs tool of the plugin called name for agent, as the
-// MCP hub calls it: the text it answered, or why it couldn't run. The hub
-// has held the call to the caller's key limit already.
-func RunPluginToolOf(ctx context.Context, name, tool string, args json.RawMessage, agent string) (string, error) {
+// MCP hub calls it: what it answered (its text, and any image it gave), or
+// why it couldn't run. The hub has held the call to the caller's key limit
+// already.
+func RunPluginToolOf(ctx context.Context, name, tool string, args json.RawMessage, agent string) (plugin.ToolAnswer, error) {
 	if !gwtool.Served(gwtool.PluginTools) {
-		return "", errors.New(errToolsOff)
+		return plugin.ToolAnswer{}, errors.New(errToolsOff)
 	}
 	spec, ts, err := pluginToolsBy(ctx, func(spec string) bool { return plugin.Name(spec) == name })
 	if err != nil {
-		return "", fmt.Errorf("magpie couldn't load its plugins: %w", err)
+		return plugin.ToolAnswer{}, fmt.Errorf("magpie couldn't load its plugins: %w", err)
 	}
 	if !slices.ContainsFunc(ts, func(t plugin.Tool) bool { return t.Name == tool }) {
-		return "", fmt.Errorf("the plugin %s isn't on in magpie, or gives no tool %s", name, tool)
+		return plugin.ToolAnswer{}, fmt.Errorf("the plugin %s isn't on in magpie, or gives no tool %s", name, tool)
 	}
 	return runPluginTool(ctx, spec, tool, args, agent)
 }
@@ -246,6 +290,7 @@ func (s *Server) toolsMCPServe(r *http.Request, m mcpMessage, one string, served
 			if len(schema) == 0 || !json.Valid(schema) {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
+			schema, _ = pluginDefaults(t).RelaxSchema(t.Name, schema)
 			list = append(list, map[string]any{
 				"name":        t.name,
 				"description": t.Description,
@@ -274,7 +319,7 @@ func (s *Server) toolsMCPServe(r *http.Request, m mcpMessage, one string, served
 				if err != nil {
 					return toolResult(err.Error(), true), nil
 				}
-				return toolResult(said, false), nil
+				return map[string]any{"content": said.Parts(), "isError": false}, nil
 			}
 		}
 		if one != "" {
@@ -286,12 +331,13 @@ func (s *Server) toolsMCPServe(r *http.Request, m mcpMessage, one string, served
 }
 
 // toolsMCPRun runs one plugin tool, held to the calling gateway key's
-// limit.
-func (s *Server) toolsMCPRun(r *http.Request, t mcpTool, args json.RawMessage) (string, error) {
+// limit: its text, and any image it gave.
+func (s *Server) toolsMCPRun(r *http.Request, t mcpTool, args json.RawMessage) (plugin.ToolAnswer, error) {
 	release, err := reserveFor(access.Caller(r.Context()), int64(len(args)), "", limitClock())
 	if err != nil {
-		return "", err
+		return plugin.ToolAnswer{}, err
 	}
 	defer release()
-	return runPluginTool(r.Context(), t.spec, t.Name, args, callerOf(r).agent)
+	args, _ = pluginDefaults(t).Fill(r.Context(), t.Name, args)
+	return runPluginTool(withToolSkills(r).Context(), t.spec, t.Name, args, callerOf(r).agent)
 }

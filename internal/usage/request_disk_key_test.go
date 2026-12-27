@@ -8,8 +8,19 @@ import "testing"
 // start reads every call shard again: on a long history ~14 s of CPU and
 // ~2.6 GB of allocations. e8e3a3eb2 (11-27), a610e77382 (12-06) and
 // 570cf7fa7c (12-08) each did it for a small saving, and none of their
-// bodies said so.
-const rowSourceKey = "source 45264b5c0a44a7b479692b1b3549747fd255b6402d0452a89897d72ffcc9281e"
+// bodies said so. Media calls priced by what they made (tmr11235 on X,
+// 12-13) moved it on purpose: the sums that skipped a call of no tokens
+// are in these files. A page counting its sums' speeds in place (12-20)
+// moved it too: the sums are built in request_page.go. Antigravity's
+// gemini-4-helium read as gemini-helium (b5b504706a, 12-21) moved it in
+// served.go without saying so; v0.1.6994 shipped that key, so it stays.
+// agy's level read as the call's effort (huipeng on Discord, 12-22) moved
+// it on purpose: agy's call parse version went to 4, so its calls cached
+// with the level in their model are read again. The probes listed by
+// their blocks (12-26) marked a chunk in request_page.go, and moved what
+// only asks the rows out of it to request_query.go: a page's sums and
+// pairings no longer move the key.
+const rowSourceKey = "source 665ff7eff0287aa42dbf8bcc2bc8646f9faf19286789a8176776b22c977b0777"
 
 // When this is red, the change touched a file in rowSource's go:embed.
 // Move the change out of it if it can live elsewhere (log_index.go and

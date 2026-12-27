@@ -221,8 +221,8 @@ func (s *Server) artifactFiles(w http.ResponseWriter, r *http.Request) {
 		artifactFilesError(w, http.StatusBadRequest, "bad_request", "a call is a small JSON object", nil)
 		return
 	}
-	if !local(r) || !loopbackHost(r.Host) {
-		artifactFilesError(w, http.StatusForbidden, "not_found", "an artifact reads files in a browser on this computer, at "+URL(), nil)
+	if !artifactViewerOK(r) {
+		artifactFilesError(w, http.StatusForbidden, "not_found", "an artifact reads files in "+artifactViewerWhere(), nil)
 		return
 	}
 	id, n, ok := ArtifactRef(r.PathValue("ref"))
@@ -370,6 +370,12 @@ func (s *Server) artifactFiles(w http.ResponseWriter, r *http.Request) {
 func filesOpen(w http.ResponseWriter, root *os.Root, p, given string) (*os.File, fs.FileInfo, bool) {
 	if p == "." {
 		artifactFilesError(w, http.StatusBadRequest, "bad_request", "read takes a file's path", nil)
+		return nil, nil, false
+	}
+	// a pipe or a device is refused before it is opened: opening a pipe
+	// waits for its writer
+	if fi, err := root.Stat(filepath.FromSlash(p)); err != nil || !fi.Mode().IsRegular() && !fi.IsDir() {
+		artifactFilesError(w, http.StatusNotFound, "not_found", "no file at "+given, nil)
 		return nil, nil, false
 	}
 	f, err := root.Open(filepath.FromSlash(p))

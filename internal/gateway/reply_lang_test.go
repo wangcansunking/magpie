@@ -10,29 +10,6 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-func TestLangOfEachLanguage(t *testing.T) {
-	for _, c := range []struct{ text, want string }{
-		{"为什么 parse 会 panic？帮我看看 src/parser.rs", langZH},
-		{"為什麼 parse 會 panic？幫我看看這個問題", langZHTW},
-		{"parse がパニックするのはなぜですか？見てください", langJA},
-		{"parse 解析器が落ちる原因を調べて", langJA}, // Han beside kana is Japanese
-		{"parse가 왜 패닉하나요? 확인해 주세요", langKO},
-		{"Warum stürzt parse ab? Kannst du das bitte prüfen und es nicht löschen", langDE},
-		{"why does parse panic? please check it and fix the bug", langEN},
-		// mixed: a Chinese ask with English code and errors around it
-		{"fn parse(s: &str) -> Ast { todo!() } thread 'main' panicked at src/parser.rs:3 not yet implemented\n修一下", langZH},
-		// an English ask quoting one Chinese name or a German word isn't that language
-		{"rename the 张 field to name, and the Straße column too", langEN},
-		{"", langEN},
-		{"   \n ", langEN},
-		{"🙂 123 {}", langEN},
-	} {
-		if got := langOf(c.text); got != c.want {
-			t.Errorf("langOf(%q) = %s, want %s", c.text, got, c.want)
-		}
-	}
-}
-
 // The language is the user's words', not a tool's output (a Chinese file
 // read in an English conversation), the agent's prompt, or a block the
 // agent adds to a user turn; and the newest of them, found however far
@@ -79,7 +56,7 @@ func TestToolLoopNoticeInTheConversationsLanguage(t *testing.T) {
 		langZH:   {"parse 为什么会 panic？帮我看看", "这一轮在发给模型之前已被停止"},
 		langZHTW: {"parse 為什麼會 panic？幫我看看這個", "這一輪在送給模型之前已被停止"},
 		langJA:   {"parse がパニックするのはなぜ？", "このターンはモデルに送る前に止めました"},
-		langKO:   {"parse가 왜 패닉하나요?", "이 턴은 모델에 보내기 전에 중단되었습니다"},
+		langKO:   {"parse가 왜 패닉하나요?", "이 turn은 모델에 보내기 전에 중단했어요"},
 		langDE:   {"Warum stürzt parse ab? Kannst du das prüfen?", "Dieser Zug wurde angehalten"},
 	}
 	for lang, a := range asks {

@@ -10,9 +10,29 @@
 //                                 tokens.pane is see-through then (below)
 //   magpie.onTheme(fn)            fn(theme) on each change of it
 //   await magpie.options.get()    the plugin's own options (plugins.json)
-//   await magpie.options.set(o)   sets them, and answers with them
+//   await magpie.options.set(o)   sets them, and answers with them;
+//                                 1 MiB of JSON at most, refused over
+//                                 it with an error whose code is
+//                                 "options_too_large" (and a message
+//                                 in the reader's language to show)
 //   await magpie.read(name, p)    a read its package.json's
 //                                 magpie.permissions declares
+//   await magpie.copy(text)       puts text on the clipboard, as
+//                                 magpie's own copy buttons do (the
+//                                 frame can't reach it), and answers
+//                                 { ok: true }. Only while the page is
+//                                 seen, on the reader's click or key
+//                                 in it (call it from the handler).
+//                                 An older magpie has none, so test
+//                                 for it first
+//   await magpie.open(url)        opens an external http(s) address in
+//                                 the browser (the frame's sandbox has
+//                                 no popups), and answers { ok: true }.
+//                                 Only while the page is seen, on the
+//                                 reader's click or key in it, one at a
+//                                 time; plain clicks on external
+//                                 <a target="_blank"> links call it for
+//                                 the page
 //   await magpie.image.copy(png)  puts a PNG (a Blob, as a canvas's
 //                                 toBlob makes it) on the clipboard
 //   await magpie.image.save(png, name)
@@ -48,9 +68,15 @@
 //                                 10 minutes is let go, and loads again
 //                                 when next opened, unless package.json
 //                                 says magpie.page.keepAlive
+//   magpie.busy(on)              says the page is at work (the chat page
+//                                 while it answers): while it is, the
+//                                 window keeps its frame, and on its other
+//                                 pages shows a pill in the header that
+//                                 takes the reader back to it
 //
 // A panel (magpie.panels) is as tall as what it draws: the window is told
-// its height as it changes.
+// its height as it changes. It sits in a card, and the card is its ground:
+// the bridge gives it none, where a page gets the window's (--magpie-bg).
 //
 // What the page leaves unstyled takes magpie's look: the bridge adds a
 // stylesheet of no weight (:where()) for the font, colours, headings,
@@ -147,7 +173,7 @@
     const w = waiting.get(m.id);
     if (!w) return;
     waiting.delete(m.id);
-    if (m.error) w.reject(new Error(m.error)); else w.resolve(m.result);
+    if (m.error) w.reject(Object.assign(new Error(m.error), typeof m.code === "string" ? { code: m.code } : {})); else w.resolve(m.result);
   });
   // What the page's own code did wrong is what breaks it. Two things that
   // reach its error handlers are not that: a script the browser put in
@@ -212,13 +238,19 @@
     },
     read: (name, params) => call("read", { name, params }),
     openPlugin: (name) => call("plugin.open", { name }),
+    open: (url) => call("url.open", { url }),
+    copy: (text) => call("text.copy", { text }),
+    // nothing answers: an older magpie, which has no pill, says it has no
+    // such call to an id no one waits on
+    busy: (on) => parent.postMessage({ magpie: 1, method: "busy", params: { busy: !!on } }, "*"),
     image: {
       copy: (png) => call("image.copy", { png }),
       save: (png, name) => call("image.save", { png, name }),
     },
   };
-  api.ready = call("hello").then(({ context, service, visible, ...theme }) => {
+  api.ready = call("hello").then(({ context, service, visible, panel, ...theme }) => {
     api.theme = theme;
+    document.documentElement.toggleAttribute("data-magpie-panel", !!panel);
     if (visible === false) api.visible = false;
     api.context = context || {};
     api.service = "";
@@ -242,6 +274,18 @@
     }).observe(document.documentElement);
     size();
   };
+  // An external <a target="_blank"> in a sandboxed frame is dropped by the
+  // browser (sandbox="allow-scripts" has no allow-popups); hand plain
+  // left-clicks on http(s) links to the window's url.open bridge.
+  document.addEventListener("click", (e) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = e.target?.closest?.("a[href]");
+    if (!a || String(a.target || "").toLowerCase() !== "_blank") return;
+    const raw = (a.getAttribute("href") || "").trim();
+    if (!/^https?:\/\//i.test(raw)) return;
+    e.preventDefault();
+    api.open(a.href).catch(() => {});
+  });
   if (document.readyState === "loading") addEventListener("DOMContentLoaded", watch); else watch();
   // magpie's look for what the page leaves unstyled: its font, colours,
   // headings, buttons, fields and tables, so a page with no stylesheet of
@@ -251,6 +295,7 @@
   base.dataset.magpie = "base";
   base.textContent = `
 :where(html) { background: var(--magpie-bg, Canvas); color: var(--magpie-fg, CanvasText); font: 13px/1.45 var(--magpie-font, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif); -webkit-font-smoothing: antialiased; }
+:where(html[data-magpie-panel]) { background: transparent; }
 :where(body) { margin: 0; padding: 20px 24px; }
 :where(h1, h2, h3, h4) { font-weight: 600; margin: 0 0 8px; letter-spacing: -.01em; }
 :where(h1) { font-size: 20px; } :where(h2) { font-size: 15px; } :where(h3, h4) { font-size: 13px; }

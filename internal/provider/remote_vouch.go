@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/netguard"
 	"github.com/yetone/magpie/internal/netproxy"
 )
 
@@ -47,7 +48,7 @@ var vouchHost = func(host string) bool {
 // vouchLookup resolves a name to the addresses it is asked to prove at;
 // swapped in tests.
 var vouchLookup = func(ctx context.Context, host string) ([]string, error) {
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := netguard.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +91,7 @@ var vouchSeen = struct {
 }{m: map[string]vouched{}}
 
 // vouch is p's netproxy.Vouch: what of its addresses may be sent its key.
-func (p Provider) vouch() netproxy.Vouch {
+func (p *Provider) vouch() netproxy.Vouch {
 	key := p.Key
 	return func(ctx context.Context, root *url.URL, ask func(*http.Request) (*http.Response, error)) (string, bool) {
 		if key == "" || !strings.EqualFold(root.Scheme, "http") || !vouchHost(root.Hostname()) {

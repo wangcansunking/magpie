@@ -19,6 +19,7 @@ import (
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/browserext"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/uncpath"
 )
 
 // Magpie Browser: the agents magpie serves use the user's own browser,
@@ -199,6 +200,58 @@ func OwnBrowserKey() string {
 	return strings.TrimSpace(string(b))
 }
 
+// BrowserKeyName names the gateway key a downloaded extension connects
+// with.
+const BrowserKeyName = "Magpie Browser"
+
+// BrowserKey is the secret of the gateway key a downloaded extension
+// connects with: the one recorded as the user's own browser's
+// (OwnBrowserKey) while it is on, else a new one, recorded. It is a
+// browser key (access.Key.Browser), which connects the extension and
+// nothing else: the zip it is written into lands in Downloads, and a copy
+// of it must not reach the user's models. One a magpie from before made
+// with full access is held to that first (access.ScopeBrowser). The
+// browser it connects is used by that key's callers, and by this
+// computer's when it connects from this computer, never by another key's.
+func BrowserKey() (string, error) {
+	if id := OwnBrowserKey(); id != "" && access.On(id) && access.ScopeBrowser(id) == nil {
+		if secret, err := access.Update("copy-key", access.Change{Key: id}); err == nil && secret != "" {
+			return secret, nil
+		}
+	}
+	secret, err := access.Update("add-key", access.Change{Name: BrowserKeyName, Browser: true})
+	if err != nil {
+		return "", err
+	}
+	who, ok := access.Authenticate(secret)
+	if !ok {
+		return "", errors.New("the key made for the extension isn't on")
+	}
+	// this computer's agents use the browser that connects with it from
+	// this computer, as they do one on loopback
+	if err := SetOwnBrowserKey(who.KeyID); err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
+// ExtensionKeyHere is the key the extension magpie writes into a folder on
+// this computer connects with: none while the gateway takes this
+// computer's callers without one, the browser key (BrowserKey) while a key
+// is asked of them too (KeyHere), so the extension keeps connecting and a
+// program that claims the extension's origin doesn't.
+func ExtensionKeyHere() string {
+	if !KeyHere() {
+		return ""
+	}
+	k, err := BrowserKey()
+	if err != nil {
+		log.Printf("Magpie Browser: no key for the extension: %v", err)
+		return ""
+	}
+	return k
+}
+
 // SetOwnBrowserKey records id as the gateway key of the user's own
 // browser (OwnBrowserKey).
 func SetOwnBrowserKey(id string) error {
@@ -329,6 +382,28 @@ func (b *browserRelay) answered(id string, result json.RawMessage) {
 	if ch != nil {
 		ch <- result
 	}
+}
+
+// browserUploadRefusal is why the files browser_upload's args name aren't
+// handed to the browser, which opens them as the user (uncpath). They are
+// read as the extension reads them: "paths" and no other case of it, and
+// what isn't a list of strings, which it would make strings of, is
+// refused. The browser may be Windows' where magpie runs in WSL.
+func browserUploadRefusal(args json.RawMessage) string {
+	var a map[string]json.RawMessage
+	if json.Unmarshal(args, &a) != nil || a["paths"] == nil {
+		return "" // no files: the extension says so
+	}
+	var paths []string
+	if json.Unmarshal(a["paths"], &paths) != nil {
+		return "paths is a list of strings: the files' full paths on this computer"
+	}
+	for _, p := range paths {
+		if why := uncpath.OnWindows(p); why != "" {
+			return "Magpie Browser " + why
+		}
+	}
+	return ""
 }
 
 // call hands a tool call to the extension and waits for its MCP result.
@@ -478,7 +553,12 @@ func (s *Server) browserExtension(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	for {
-		_, data, err := ws.Read(ctx)
+		// a picture is most of a megabyte, read into a buffer of its size
+		_, rd, err := ws.Reader(ctx)
+		if err != nil {
+			return
+		}
+		data, err := readSized(rd, 0)
 		if err != nil {
 			return
 		}
@@ -489,7 +569,8 @@ func (s *Server) browserExtension(w http.ResponseWriter, r *http.Request) {
 			Version string          `json:"version"`
 			Agent   string          `json:"agent"`
 		}
-		if json.Unmarshal(data, &m) != nil {
+		// Result is data's own bytes, which nothing writes again
+		if decodeJSONView(data, &m) != nil {
 			continue
 		}
 		switch {
@@ -511,7 +592,7 @@ func (s *Server) browserExtension(w http.ResponseWriter, r *http.Request) {
 				// to reload itself: an unpacked one that calls
 				// chrome.runtime.reload() doesn't come back (Chrome for
 				// Testing 1234, headless and not, loaded either way).
-				browserext.Refresh(URL())
+				browserext.Refresh(URL(), ExtensionKeyHere())
 			}
 		case m.Type == "ping":
 			c.send(ctx, map[string]string{"type": "pong"})
@@ -635,12 +716,17 @@ func (s *Server) browserToolCall(r *http.Request, name string, raw json.RawMessa
 			return said(toolResult("Calls now go to "+c.id+" ("+c.name()+"). browser_tabs lists its tabs.", false))
 		}
 	}
+	if p.Name == "browser_upload" {
+		if why := browserUploadRefusal(p.Arguments); why != "" {
+			return said(toolResult(why, true))
+		}
+	}
 	out, err := s.browser.call(r.Context(), session, p.Name, p.Arguments)
 	if err != nil {
 		return said(toolResult(err.Error(), true))
 	}
-	var result map[string]any
-	if json.Unmarshal(out, &result) != nil || result["content"] == nil {
+	result := browserResult(p.Name, out)
+	if result["content"] == nil {
 		return toolResult("Magpie Browser answered with something that isn't a tool result: update it (magpie's Library → Magpie Browser)", true)
 	}
 	// with two browsers connected, the list of tabs says whose they are
@@ -722,6 +808,53 @@ func browserReloadHow(c *browserConn) string {
 	return "it is reloaded on chrome://extensions (edge://extensions in Edge): magpie has put the new one in its folder already"
 }
 
+// browserResult is out, the extension's answer to tool, nil for one that
+// isn't an object, as encoding/json reads it. A screenshot's picture is
+// out's own bytes, not a copy of most of a megabyte; everything else is a
+// copy, for what is kept of a page doesn't keep the picture beside it.
+func browserResult(tool string, out json.RawMessage) (result map[string]any) {
+	var top map[string]json.RawMessage
+	var parts []map[string]json.RawMessage
+	if tool != "browser_screenshot" || decodeJSONView(out, &top) != nil ||
+		len(top["content"]) == 0 || top["content"][0] != '[' || decodeJSONView(top["content"], &parts) != nil {
+		if json.Unmarshal(out, &result) != nil {
+			return nil
+		}
+		return result
+	}
+	result = make(map[string]any, len(top))
+	for name, raw := range top {
+		if name != "content" {
+			result[name] = owned(raw)
+		}
+	}
+	content := make([]any, len(parts))
+	for i, p := range parts {
+		if p == nil {
+			continue // null
+		}
+		part := make(map[string]any, len(p))
+		for name, raw := range p {
+			var data string
+			if name == "data" && raw[0] == '"' && decodeJSONFacts(raw, &data) == nil {
+				part[name] = data
+				continue
+			}
+			part[name] = owned(raw)
+		}
+		content[i] = part
+	}
+	result["content"] = content
+	return result
+}
+
+// owned is raw, a valid JSON value, as encoding/json reads it, sharing
+// nothing with raw.
+func owned(raw json.RawMessage) (v any) {
+	json.Unmarshal(raw, &v)
+	return v
+}
+
 // browserPicture is a picture of session's window (base64), at size (nil
 // for the window's), or why there is none.
 func (s *Server) browserPicture(r *http.Request, session string, size json.RawMessage) (data, why string) {
@@ -733,7 +866,7 @@ func (s *Server) browserPicture(r *http.Request, session string, size json.RawMe
 		Content []struct{ Type, Data string }
 		IsError bool
 	}
-	if json.Unmarshal(out, &shot) == nil && !shot.IsError {
+	if decodeJSONFacts(out, &shot) == nil && !shot.IsError {
 		for _, c := range shot.Content {
 			if c.Type == "image" && c.Data != "" {
 				return c.Data, ""

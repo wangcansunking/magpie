@@ -11,6 +11,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { openAdd } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -130,8 +131,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // Subscriptions has it, as its last row
         await page.goto("http://magpie.test/?view=providers");
         await page.locator("#addProvider").waitFor();
-        assert.equal(await page.locator("#view-providers .after-list .more-subs").count(), 0);
-        await page.locator("#addProvider").click();
+        assert.equal(await page.locator("#view-providers :is(.pv-head, .after-list) .more-subs").count(), 0);
+        await openAdd(page);
         const row = page.locator("#addSheet .tile.more-plugins");
         await row.waitFor();
         await shot(page.locator("#addSheet"), `plugins-row-${engine}-${lang}`);

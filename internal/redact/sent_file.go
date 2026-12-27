@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/fileid"
 	"github.com/yetone/magpie/internal/steady"
 )
 
@@ -34,10 +35,12 @@ import (
 const sentSaveAfter = 5 * time.Second
 
 // sentMagic heads the file. A file of the first version, sentMagicV1,
-// keyed each text by its whole hash; it is read too, its keys cut to the
-// half the memo keeps, so an update goes on with what it remembered.
+// keyed each text by its whole hash; version 2 named kinds and finders by
+// index; version 3 also keeps the rule pack category of a plugin span.
+// Older files are read too, so an update goes on with what it remembered.
 const (
-	sentMagic   = "magpie-sent 2\n"
+	sentMagic   = "magpie-sent 3\n"
+	sentMagicV2 = "magpie-sent 2\n"
 	sentMagicV1 = "magpie-sent 1\n"
 )
 
@@ -90,7 +93,9 @@ const sentCountWidth = 5
 // tests each gateway sets its own HOME's path, so a timer an earlier test
 // armed fired inside a later one and wrote redact-sent into a folder its
 // cleanup was removing (#9474, #9506). A write already under way is
-// waited for (sentSaving), so none goes to the old path after this.
+// waited for (sentSaving), so none goes to the old path after this, and a
+// timer that has fired and waits for its turn finds its path gone and
+// writes nothing (flushSentAt).
 func SetSentPath(path string) {
 	sentSaving.Lock()
 	defer sentSaving.Unlock()
@@ -125,14 +130,14 @@ func loadSent() {
 		return
 	}
 	g, used, err := decodeSentAt(b)
-	if err != nil || len(g.texts) == 0 {
+	if err != nil || g.texts.len() == 0 {
 		return
 	}
 	if n, w, ok := sentHead(b); ok && used == len(b) {
 		// added to from here (FlushSent). One with more after its
 		// counted texts (an add cut off before it was counted) is
 		// written whole.
-		if info, err := os.Stat(path); err == nil && info.Size() == int64(len(b)) {
+		if info, err := fileid.Stat(path); err == nil && info.Size() == int64(len(b)) {
 			sentFile.Lock()
 			if sentFile.path == path {
 				sentFile.read = &sentDiskState{path: path, count: n, width: w, size: info.Size(), info: info}
@@ -142,22 +147,17 @@ func loadSent() {
 	}
 	// the older generation: what is used again moves to the newer one
 	// (sentSpans), and what isn't goes at the next turnover
-	if sentMemo.old.texts == nil && len(sentMemo.cur.texts) == 0 {
+	if sentMemo.old.texts.len() == 0 && sentMemo.cur.texts.len() == 0 {
 		sentMemo.old = g // as read: nothing to merge it with
 	} else {
-		for k, v := range g.texts {
-			if _, ok := sentMemo.cur.texts[k]; ok {
+		for k, v := range g.texts.all {
+			if _, ok := sentMemo.cur.texts.get(k); ok {
 				continue
 			}
-			if _, ok := sentMemo.old.texts[k]; !ok {
+			if _, ok := sentMemo.old.texts.get(k); !ok {
 				sentMemo.old.put(k, g.placesOf(v))
 			}
 		}
-	}
-	if sentMemo.cur.texts == nil {
-		// a nil newer generation is a turnover at the next sentAdd, which
-		// would let go of what was just read
-		sentMemo.cur.texts = make(map[sentKey]uint32)
 	}
 }
 
@@ -182,7 +182,8 @@ func sentChanged(k sentKey) {
 		}
 	}
 	if sentFile.timer == nil {
-		sentFile.timer = time.AfterFunc(sentSaveAfter, func() { FlushSent() })
+		path := sentFile.path
+		sentFile.timer = time.AfterFunc(sentSaveAfter, func() { flushSentAt(path) })
 	}
 }
 
@@ -192,6 +193,26 @@ func sentChanged(k sentKey) {
 func FlushSent() {
 	sentSaving.Lock()
 	defer sentSaving.Unlock()
+	flushSentLocked()
+}
+
+// flushSentAt is the save sentChanged set for the file at path: one set
+// for another writes nothing. Stopping its timer isn't enough: one that
+// fired as the path changed waited for sentSaving, then wrote to the new
+// path at once, 5s before a save of that path's was due.
+func flushSentAt(path string) {
+	sentSaving.Lock()
+	defer sentSaving.Unlock()
+	sentFile.Lock()
+	still := sentFile.path == path // and stays so: SetSentPath takes sentSaving
+	sentFile.Unlock()
+	if still {
+		flushSentLocked()
+	}
+}
+
+// flushSentLocked is FlushSent, with sentSaving held.
+func flushSentLocked() {
 	sentFile.Lock()
 	if sentFile.timer != nil {
 		sentFile.timer.Stop()
@@ -220,7 +241,7 @@ func FlushSent() {
 				pl, ok = sentMemo.old.get(k)
 			}
 			if ok {
-				add = appendSentEntry(add, &k, pl)
+				add = appendSentEntry(add, k, pl)
 				n++
 			}
 		}
@@ -248,7 +269,7 @@ func FlushSent() {
 		sentFile.Unlock()
 		return
 	}
-	if info, err := os.Stat(path); err == nil && info.Size() == int64(len(b)) {
+	if info, err := fileid.Stat(path); err == nil && info.Size() == int64(len(b)) {
 		sentDisk.path, sentDisk.count, sentDisk.width, sentDisk.size, sentDisk.info = path, n, sentCountWidth, info.Size(), info
 	}
 }
@@ -258,7 +279,7 @@ func FlushSent() {
 // the memo does: what a turnover let go of goes at the next whole
 // write. Called with sentMemo held, and sentSaving.
 func sentRoomFor(n int) bool {
-	live := len(sentMemo.cur.texts) + len(sentMemo.old.texts)
+	live := sentMemo.cur.texts.len() + sentMemo.old.texts.len()
 	c := sentDisk.count + n
 	return c <= 2*sentEntries && c <= live+live/4+256 && c < 1<<(7*sentDisk.width)
 }
@@ -381,18 +402,18 @@ func encodeSentGens(cur, old *sentGen, size int) []byte {
 func encodeSentGensN(cur, old *sentGen, size int) ([]byte, int) {
 	const room = len(sentMagic) + sentCountWidth
 	if size < room {
-		size = room + 20*(len(cur.texts)+len(old.texts)) + 40*(len(cur.places)+len(old.places))
+		size = room + 20*(cur.texts.len()+old.texts.len()) + 40*(len(cur.places)+len(old.places))
 	}
 	b := make([]byte, room, size+size/16)
 	n := 0
-	for k, v := range old.texts {
-		if _, ok := cur.texts[k]; !ok {
-			b = appendSentEntry(b, &k, old.placesOf(v))
+	for k, v := range old.texts.all {
+		if _, ok := cur.texts.get(k); !ok {
+			b = appendSentEntry(b, k, old.placesOf(v))
 			n++
 		}
 	}
-	for k, v := range cur.texts {
-		b = appendSentEntry(b, &k, cur.placesOf(v))
+	for k, v := range cur.texts.all {
+		b = appendSentEntry(b, k, cur.placesOf(v))
 		n++
 	}
 	copy(b, sentMagic)
@@ -400,17 +421,19 @@ func encodeSentGensN(cur, old *sentGen, size int) ([]byte, int) {
 	return b, n
 }
 
-func appendSentEntry(b []byte, k *sentKey, pl []sentPlace) []byte {
+func appendSentEntry(b []byte, k sentKey, pl []sentPlace) []byte {
 	b = append(b, k[:]...)
 	b = binary.AppendUvarint(b, uint64(len(pl)))
 	for _, p := range pl {
 		b = binary.AppendUvarint(b, uint64(p.start))
 		b = binary.AppendUvarint(b, uint64(p.end))
-		kind, by := sentNames.list[p.kind], sentNames.list[p.by]
+		kind, by, cat := sentNames.list[p.kind], sentNames.list[p.by], sentNames.list[p.cat]
 		b = binary.AppendUvarint(b, uint64(len(kind)))
 		b = append(b, kind...)
 		b = binary.AppendUvarint(b, uint64(len(by)))
 		b = append(b, by...)
+		b = binary.AppendUvarint(b, uint64(len(cat)))
+		b = append(b, cat...)
 		b = binary.LittleEndian.AppendUint64(b, math.Float64bits(p.score))
 		if p.bare {
 			b = append(b, 1)
@@ -427,7 +450,7 @@ var errSentFile = errors.New("redact: not a file of texts sent")
 // or finder's name is near it.
 const maxSentField = 1 << 30
 
-// decodeSent reads a file of either version into a generation of its
+// decodeSent reads a file of any version into a generation of its
 // own, read in place: no reader, and a name a place gives is looked up,
 // not made, unless it is new. A file that isn't whole is an error, and
 // nothing of it is kept. Called with sentMemo held (sentNames).
@@ -445,12 +468,21 @@ func decodeSent(b []byte) (sentGen, error) {
 func decodeSentAt(whole []byte) (sentGen, int, error) {
 	b := whole
 	keyLen := 16
+	version := 3
 	switch {
 	case bytes.HasPrefix(b, []byte(sentMagic)):
 		b = b[len(sentMagic):]
+	case bytes.HasPrefix(b, []byte(sentMagicV2)):
+		b = b[len(sentMagicV2):]
+		version = 2
 	case bytes.HasPrefix(b, []byte(sentMagicV1)):
 		b, keyLen = b[len(sentMagicV1):], 32
+		version = 1
 	default:
+		return sentGen{}, 0, errSentFile
+	}
+	empty, ok := sentName("")
+	if !ok {
 		return sentGen{}, 0, errSentFile
 	}
 	bad := false
@@ -479,16 +511,19 @@ func decodeSentAt(whole []byte) (sentGen, int, error) {
 		return i
 	}
 	n := num()
-	if bad || n > 2*sentEntries {
+	if bad || n > 2*sentEntries || uint64(len(whole)) > math.MaxUint32 {
 		return sentGen{}, 0, errSentFile
 	}
-	g := sentGen{texts: make(map[sentKey]uint32, n)}
+	var g sentGen
+	// where each text's key is in the file, and its value: the keys are
+	// taken from there into g's table at the end
+	keyAt, vals := make([]uint32, 0, n), make([]uint32, 0, n)
 	var pl []sentPlace
 	for range n {
 		if len(b) < keyLen {
 			return sentGen{}, 0, errSentFile
 		}
-		k := sentKey(b[:16])
+		keyAt = append(keyAt, uint32(len(whole)-len(b)))
 		b = b[keyLen:]
 		c := num()
 		if bad || c > len(b) {
@@ -498,17 +533,24 @@ func decodeSentAt(whole []byte) (sentGen, int, error) {
 		for range c {
 			start, end := num(), num()
 			kind, by := name(), name()
+			cat := empty
+			if version >= 3 {
+				cat = name()
+			}
 			if bad || end < start || end > math.MaxUint32 || len(b) < 9 {
 				return sentGen{}, 0, errSentFile
 			}
 			pl = append(pl, sentPlace{start: uint32(start), end: uint32(end), kind: kind, by: by,
-				score: math.Float64frombits(binary.LittleEndian.Uint64(b)), bare: b[8] == 1})
+				cat: cat, score: math.Float64frombits(binary.LittleEndian.Uint64(b)), bare: b[8] == 1})
 			b = b[9:]
 		}
-		if !g.put(k, pl) {
+		v, ok := g.keep(pl)
+		if !ok {
 			return sentGen{}, 0, errSentFile
 		}
+		vals = append(vals, v)
 	}
+	g.texts = hashTableOf(vals, func(i uint32) *[16]byte { return (*[16]byte)(whole[keyAt[i]:]) })
 	// grown by doubling as read: held at its size
 	if cap(g.places)-len(g.places) > len(g.places)/8 {
 		g.places = slices.Clone(g.places)

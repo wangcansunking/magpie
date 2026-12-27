@@ -20,7 +20,7 @@ const { chromium, webkit } = require("playwright");
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 const LANGS = process.env.LANGS ? process.env.LANGS.split(",") : ["en", "zh", "zh-TW", "ja", "de"];
 const WIDTHS = process.env.WIDTHS ? process.env.WIDTHS.split(",").map(Number) : [1200, 1024];
-const card = (i) => ({ id: "g" + String(i).padStart(11, "0"), url: `https://usemagpie.ai/g/${i}`, title: `Group ${i}`, author: "ZYY", description: "x first, then y", version: 1, members: ["a/x", "b/y"], routing: "order", rules: 0, likes: 0, here: 1 });
+const card = (i) => ({ id: "g" + String(i).padStart(11, "0"), url: `https://usemagpie.ai/g/${i}`, title: `Group ${i}`, author: "ZYY", description: "x first, then y", version: 1, members: ["a/x", "b/y"], routing: "order", rules: 0, likes: 0, here: 1, of: 2 });
 // a page of groups, more than the window holds
 const CARDS = Array.from({ length: 24 }, (_, i) => card(i));
 
@@ -67,7 +67,7 @@ const look = (page) => page.evaluate(() => {
     parts, buttons: crumb.querySelectorAll("button").length, clear,
     cursor: up && getComputedStyle(up).cursor, tabIndex: up?.tabIndex, drag: up && getComputedStyle(up).getPropertyValue("--wails-draggable").trim(),
     ownInSight: !!o && o.bottom > v.top && o.top < v.bottom, scrolled: view.scrollTop,
-    toolsL: parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--tools-l")), right,
+    toolsL: parseFloat(getComputedStyle(crumb).getPropertyValue("--tools-l")), right,
     readAloud: crumb.getAttribute("aria-hidden") !== "true",
   };
 });
@@ -98,7 +98,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await view.locator(".rt-gal-card").nth(CARDS.length - 1).waitFor({ timeout: 15000 });
         assert.equal(await page.evaluate(() => document.body.classList.contains("side-nav")), true, "beside the sidebar");
         const say = (k) => page.evaluate((k) => t(k), k);
-        const [models, groups, gallery] = [await say("Models"), await say("Routing groups"), await say("Group gallery")];
+        const [models, groups, gallery] = [await say("My models"), await say("Routing groups"), await say("Group gallery")];
         await frame(page);
 
         // at the top: the tab's part a button, the rest text
